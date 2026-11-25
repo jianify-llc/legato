@@ -12,6 +12,8 @@ For an ID-only Queue notification, `claimQueuedInTx` takes the task types availa
 
 `reserveDispatchByTypeInTx` applies the configured budget for the locked task's type and returns the previous status with the reservation. The caller sends the notification after confirming the reservation. The fixed-budget `reserveDispatchInTx` uses the same write.
 
+`failInTx` can compare a confirmed checkpoint with `checkpoint.previous` before settling failure. Omit `checkpoint.next` to keep the stored checkpoint.
+
 `yieldInTx` keeps the current checkpoint when `next` is undefined and clears it when `next` is null. An optional `minimumDelayMs` schedules the next slice no earlier than the requested delay after the Task row lock is acquired. A later absolute `nextRunAt` still takes precedence.
 
 ## Installation

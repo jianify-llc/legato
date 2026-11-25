@@ -23,7 +23,7 @@ export const TASK_RECOVERED = "TASK_RECOVERED";
 export const TASK_FAILURE_BUDGET_BASELINE = "TASK_FAILURE_BUDGET_BASELINE";
 type FailureCompletion = Pick<Completion, "result"> & {
   expectedType?: string;
-  checkpoint?: { previous: Json | null; next: Json };
+  checkpoint?: { previous: Json | null; next?: Json };
 };
 type ScopedRevocation = {
   leaseId: string;
@@ -495,6 +495,7 @@ export class TaskRepository<I extends TaskId = string> {
       : "($13::text IS NULL OR t.type=$13)";
     const candidate = `${ownerCandidate} AND ${scope}`;
     const progress = completion?.checkpoint;
+    const nextCheckpoint = progress?.next;
     const hardExpired = `locked.started_at+${HARD_SLICE_MS}*interval '1 millisecond'<=clock_timestamp()`;
     const eligible = expired
       ? `(locked.lease_expires_at<=clock_timestamp() OR ${hardExpired})`
@@ -515,7 +516,7 @@ export class TaskRepository<I extends TaskId = string> {
       fail_reasons=fail_reasons||jsonb_build_array(jsonb_build_object('failedAt',to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'runAttempt',run_attempts,'phase',$9::text,'resultCode',${code},'diagnostics',$10::jsonb,'retryable',$4::boolean)),
       last_failed_run_attempt=run_attempts,last_failed_at=clock_timestamp(),result_code=${code},
       result=CASE WHEN $11 THEN $12::jsonb ELSE result END,
-      ${progress ? "execution_state=$15::jsonb," : ""}
+      ${nextCheckpoint !== undefined ? "execution_state=$15::jsonb," : ""}
       execution_ms=${this.elapsed()},lease_id=NULL,lease_expires_at=NULL,started_at=NULL,next_dispatch_at=NULL,updated_at=clock_timestamp()
       WHERE ${this.lockedRowWhere(eligible)} RETURNING ${this.projection()}`,
       [
@@ -534,7 +535,12 @@ export class TaskRepository<I extends TaskId = string> {
         completion?.expectedType ?? null,
         ...(revoked
           ? [revoked.userId, revoked.timeoutCode]
-          : progress ? [checkpoint(progress.previous), checkpoint(progress.next)] : []),
+          : progress
+            ? [
+                checkpoint(progress.previous),
+                ...(nextCheckpoint !== undefined ? [checkpoint(nextCheckpoint)] : []),
+              ]
+            : []),
       ],
       progress ? `${leaseTimes}, execution_state` : leaseTimes,
       candidate,

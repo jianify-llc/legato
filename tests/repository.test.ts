@@ -388,6 +388,22 @@ integration("failure saves a matching checkpoint and retry state in one statemen
   assert.deepEqual(failed?.executionState, { cursor: 9 });
 });
 
+integration("failure can compare progress without replacing the checkpoint", async () => {
+  const running = await claim((await create()).id);
+  const owner = running.leaseId!;
+  const progress = { report: "submitting" };
+  await repo.saveCheckpointInTx(pool!, running.id, owner, null, progress);
+  assert.equal(await repo.failInTx(pool!, running.id, owner, failure, policy, {
+    checkpoint: { previous: null },
+  }), null);
+  const failed = await repo.failInTx(pool!, running.id, owner, failure, policy, {
+    checkpoint: { previous: progress },
+  });
+  assert.equal(failed?.status, "retry_wait");
+  assert.equal(failed?.failureCount, 1);
+  assert.deepEqual(failed?.executionState, progress);
+});
+
 integration("waiting settlement preserves progress and only one concurrent write succeeds", async () => {
   const task = await create();
   const codes = { expired: "EXPIRED", exhausted: "EXHAUSTED" };
