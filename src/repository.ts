@@ -613,6 +613,28 @@ export class TaskRepository<I extends TaskId = string> {
       [id, reservedAt],
     );
   }
+  /** Settle an unowned waiting candidate without charging an execution attempt. */
+  settleWaitingInTx(
+    tx: Sql,
+    id: I,
+    expected: Pick<TaskRecord<I>, "type" | "userId" | "status">,
+    maxFailures: number | null,
+    codes: { expired: string; exhausted: string },
+  ) {
+    const limit = "CASE WHEN t.execution_mode='inline' THEN 1 ELSE $5::integer END";
+    const exhausted = `CASE WHEN (${limit}) IS NULL THEN false ELSE ${failureCountSql()} >= (${limit}) END`;
+    return this.one(
+      tx,
+      `UPDATE ${this.table} AS t SET status='failed',
+        result_code=CASE WHEN ${exhausted} THEN $6::text ELSE $7::text END,
+        next_dispatch_at=NULL,finished_at=clock_timestamp(),updated_at=clock_timestamp()
+        WHERE t.id=$1 AND t.type=$2 AND t.user_id IS NOT DISTINCT FROM $3::uuid
+          AND t.status=$4 AND t.status IN ('pending','queued','retry_wait') AND t.lease_id IS NULL
+          AND ((${exhausted}) OR t.expires_at<=clock_timestamp())
+        RETURNING ${this.projection()}`,
+      [id, expected.type, expected.userId, expected.status, maxFailures, codes.exhausted, codes.expired],
+    );
+  }
   /** Explicit recovery resets only the failure budget; audit history and slice/time totals stay intact. */
   async recoverInTx(tx: Sql, id: I) {
     return this.one(

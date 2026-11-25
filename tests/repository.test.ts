@@ -388,6 +388,45 @@ integration("failure saves a matching checkpoint and retry state in one statemen
   assert.deepEqual(failed?.executionState, { cursor: 9 });
 });
 
+integration("waiting settlement preserves progress and only one concurrent write succeeds", async () => {
+  const task = await create();
+  const codes = { expired: "EXPIRED", exhausted: "EXHAUSTED" };
+  const settle = (expected = task) =>
+    repo.settleWaitingInTx(pool!, task.id, expected, policy.limit, codes);
+  assert.equal(await settle(), null);
+
+  await query(
+    `UPDATE "${schema}".queue_tasks
+     SET expires_at=clock_timestamp(),execution_state='{"cursor":3}' WHERE id=$1`,
+    [task.id],
+  );
+  assert.equal(await settle({ ...task, userId: crypto.randomUUID() }), null);
+  const receipts = (await Promise.all([settle(), settle()])).filter(Boolean);
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0]?.status, "failed");
+  assert.equal(receipts[0]?.resultCode, codes.expired);
+  assert.equal(receipts[0]?.runAttempts, 0);
+  assert.deepEqual(receipts[0]?.executionState, { cursor: 3 });
+});
+
+integration("waiting settlement prioritizes exhausted failure budget over expiry", async () => {
+  const running = await claim((await create()).id);
+  const waiting = await repo.failInTx(pool!, running.id, running.leaseId!, failure, policy);
+  assert.ok(waiting);
+  assert.equal(waiting.status, "retry_wait");
+  await query(
+    `UPDATE "${schema}".queue_tasks SET expires_at=clock_timestamp() WHERE id=$1`,
+    [running.id],
+  );
+  const settled = await repo.settleWaitingInTx(pool!, waiting.id, waiting, 1, {
+    expired: "EXPIRED", exhausted: "EXHAUSTED",
+  });
+  assert.equal(settled?.resultCode, "EXHAUSTED");
+  assert.equal(settled?.failureCount, waiting.failureCount);
+  assert.equal(settled?.runAttempts, waiting.runAttempts);
+  assert.deepEqual(settled?.lastFailure, waiting.lastFailure);
+});
+
 integration("scoped revocation classifies the expiry after waiting and matches the actual task", async () => {
   const running = await claim((await create()).id);
   const scope = {
