@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   HARD_SLICE_MS,
+  TASK_RENEW_MS,
   SOFT_SLICE_MS,
   SliceBudget,
   TaskLeaseLost,
@@ -274,4 +275,94 @@ test("renewal errors retain the last confirmed deadline", async (t) => {
       },
     );
   }
+});
+
+test("settled hard timeout does not wait for an in-flight renewal", async (t) => {
+  for (const outcome of ["success", "rejection"] as const) {
+    await t.test(outcome, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+      let finishRenewal!: (value: Date) => void;
+      let rejectRenewal!: (error: Error) => void;
+      let finishSettlement!: () => void;
+      const renewal = new Promise<Date>((resolve, reject) => {
+        finishRenewal = resolve;
+        rejectRenewal = reject;
+      });
+      const settlement = new Promise<void>((resolve) => {
+        finishSettlement = resolve;
+      });
+      let renewals = 0;
+      let settlements = 0;
+      let renewalErrors = 0;
+      let returned = false;
+      const running = runSlice({
+        startedAt: new Date(Date.now() - HARD_SLICE_MS + TASK_RENEW_MS + 10_000),
+        leaseExpiresAt: new Date(Date.now() + TASK_RENEW_MS * 2),
+        renew: () => { renewals++; return renewal; },
+        execute: async () => new Promise(() => {}),
+        onTimeout: () => { settlements++; return settlement; },
+        onRenewError: () => { renewalErrors++; throw new Error("observer failed"); },
+      });
+      const observed = running.then(
+        () => { returned = true; return null; },
+        (error: unknown) => { returned = true; return error; },
+      );
+      t.mock.timers.tick(TASK_RENEW_MS);
+      assert.equal(renewals, 1);
+      t.mock.timers.tick(10_000);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(settlements, 1);
+      assert.equal(returned, false, "Timeout must wait for revocation");
+      finishSettlement();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(returned, true, "Revocation must not wait for renewal");
+      assert.ok((await observed) instanceof TaskTimeout);
+      if (outcome === "success") finishRenewal(new Date(Date.now() + TASK_RENEW_MS * 2));
+      else rejectRenewal(new Error("renewal failed"));
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(HARD_SLICE_MS);
+      assert.equal(renewals, 1);
+      assert.equal(settlements, 1);
+      assert.equal(renewalErrors, outcome === "rejection" ? 1 : 0);
+    });
+  }
+});
+
+
+test("failed timeout settlement propagates without waiting for renewal", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  let finishRenewal!: (value: Date) => void;
+  let failSettlement!: (error: Error) => void;
+  const renewal = new Promise<Date>((resolve) => { finishRenewal = resolve; });
+  const settlement = new Promise<void>((_, reject) => { failSettlement = reject; });
+  let renewals = 0;
+  let settlements = 0;
+  let returned = false;
+  const running = runSlice({
+    startedAt: new Date(Date.now() - HARD_SLICE_MS + TASK_RENEW_MS + 10_000),
+    leaseExpiresAt: new Date(Date.now() + TASK_RENEW_MS * 2),
+    renew: () => { renewals++; return renewal; },
+    execute: async () => new Promise(() => {}),
+    onTimeout: () => { settlements++; return settlement; },
+  });
+  const observed = running.then(
+    () => { returned = true; return null; },
+    (error: unknown) => { returned = true; return error; },
+  );
+  t.mock.timers.tick(TASK_RENEW_MS);
+  assert.equal(renewals, 1);
+  t.mock.timers.tick(10_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settlements, 1);
+  assert.equal(returned, false);
+  const failure = new Error("settlement failed");
+  failSettlement(failure);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(returned, true, "Failed settlement must not wait for renewal");
+  assert.equal(await observed, failure);
+  finishRenewal(new Date(Date.now() + TASK_RENEW_MS * 2));
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(HARD_SLICE_MS);
+  assert.equal(renewals, 1);
+  assert.equal(settlements, 1);
 });
