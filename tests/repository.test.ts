@@ -1119,11 +1119,27 @@ integration(
       }),
     );
     assert.equal(await repo.stopForMigrationInTx(pool!, task.id), null);
-    await query(
-      `UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`,
-      [task.id],
-    );
-    const stopped = (await repo.stopForMigrationInTx(pool!, task.id))!;
+    const { pending } = await tx(async (blocker) => {
+      const pid = (await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await blocker.query(
+        `UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`,
+        [task.id],
+      );
+      const pending = repo.stopForMigrationInTx(pool!, task.id);
+      let blocked = false;
+      for (let attempt = 0; attempt < 100 && !blocked; attempt++) {
+        const check = await query(
+          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))) AS blocked",
+          [pid],
+        );
+        blocked = check.rows[0].blocked;
+        if (!blocked) await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.equal(blocked, true);
+      return { pending };
+    });
+    const stopped = await pending;
+    assert.ok(stopped);
     assert.equal(stopped.status, "manual");
     assert.equal(stopped.executionState, null);
     assert.equal(stopped.leaseId, null);
