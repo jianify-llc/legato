@@ -208,7 +208,9 @@ test("finishing during renewal drains it without leaving an expiry timer", async
           return error;
         },
       );
-      t.mock.timers.tick(20_000);
+      t.mock.timers.tick(19_999);
+      assert.equal(renewals, 0);
+      t.mock.timers.tick(1);
       assert.equal(renewals, 1);
       finish();
       await new Promise((resolve) => setImmediate(resolve));
