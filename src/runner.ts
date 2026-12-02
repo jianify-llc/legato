@@ -58,10 +58,6 @@ export async function runSlice<T>(options: SliceOptions<T>): Promise<T> {
   const renew = async () => {
     try {
       budget.assertActive();
-      if (Date.now() >= expiresAt) {
-        lose();
-        return;
-      }
       const next = await options.renew();
       if (!next) lose();
       else {
@@ -89,10 +85,6 @@ export async function runSlice<T>(options: SliceOptions<T>): Promise<T> {
   };
   try {
     budget.assertActive();
-    if (Date.now() >= expiresAt) {
-      lose();
-      signal.throwIfAborted();
-    }
     // Arm the hard timer only after the startup checks.
     const timeout = new Promise<never>((_, reject) => {
       hardTimer = setTimeout(
