@@ -183,7 +183,7 @@ test("finishing during renewal drains it without leaving an expiry timer", async
       let returned = false;
       const running = runSlice({
         startedAt: new Date(),
-        leaseExpiresAt: new Date(Date.now() + 180_000),
+        leaseExpiresAt: new Date(Date.now() + 60_000),
         renew: async () => {
           renewals++;
           return renewalGate;
@@ -208,7 +208,7 @@ test("finishing during renewal drains it without leaving an expiry timer", async
           return error;
         },
       );
-      t.mock.timers.tick(60_000);
+      t.mock.timers.tick(20_000);
       assert.equal(renewals, 1);
       finish();
       await new Promise((resolve) => setImmediate(resolve));
@@ -217,7 +217,7 @@ test("finishing during renewal drains it without leaving an expiry timer", async
         false,
         "Execution must await its in-flight renewal",
       );
-      renewed(new Date(Date.now() + 180_000));
+      renewed(new Date(Date.now() + 60_000));
       const result = await observed;
       if (outcome === "error")
         assert.equal((result as Error).message, "business");
@@ -334,11 +334,11 @@ test("renewal errors retain the last confirmed deadline", async (t) => {
         const error = new Error("database unavailable");
         const running = runSlice({
           startedAt: new Date(),
-          leaseExpiresAt: new Date(Date.now() + 180_000),
+          leaseExpiresAt: new Date(Date.now() + 60_000),
           renew: async () => {
             renewals++;
             if (!recovers || renewals !== 2) throw error;
-            return new Date(Date.now() + 180_000);
+            return new Date(Date.now() + 60_000);
           },
           execute: async (budget) =>
             new Promise((_, reject) => {
@@ -352,11 +352,11 @@ test("renewal errors retain the last confirmed deadline", async (t) => {
         });
         const rejected = assert.rejects(running, TaskLeaseLost);
         for (let i = 0; i < (recovers ? 4 : 2); i++) {
-          t.mock.timers.tick(60_000);
+          t.mock.timers.tick(20_000);
           await new Promise((resolve) => setImmediate(resolve));
           assert.equal(signal.aborted, false);
         }
-        t.mock.timers.tick(59_999);
+        t.mock.timers.tick(19_999);
         assert.equal(signal.aborted, false);
         t.mock.timers.tick(1);
         await rejected;

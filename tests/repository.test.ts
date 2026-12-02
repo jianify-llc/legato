@@ -9,7 +9,7 @@ import {
   TASK_FAILURE_BUDGET_BASELINE,
   TASK_RECOVERED,
 } from "../src/repository.js";
-import { taskMetrics } from "../src/policy.js";
+import { taskMetrics, TaskLeaseLost } from "../src/policy.js";
 import type { TaskRecord } from "../src/types.js";
 
 const url = process.env.LEGATO_TEST_DATABASE_URL;
@@ -724,8 +724,9 @@ integration(
   },
 );
 
-integration(
-  "a pure row lock wait cannot authorize a write using the earlier clock",
+for (const action of ["completion", "ownership check"] as const) {
+  integration(
+  `${action} waits for the lock and rejects a lease that expired while waiting`,
   async () => {
     const task = await create();
     const running = (await repo.claimInTx(pool!, task.id, { leaseMs: 250 }))!;
@@ -739,9 +740,9 @@ integration(
       );
       const pid = (await writer.query("SELECT pg_backend_pid() AS id")).rows[0]
         .id;
-      const pending = repo.completeInTx(writer, task.id, running.leaseId!, {
-        resultCode: "STALE",
-      });
+      const pending = action === "ownership check"
+        ? assert.rejects(repo.assertOwnedInTx(writer, task.id, running.leaseId!, true), TaskLeaseLost)
+        : repo.completeInTx(writer, task.id, running.leaseId!, { resultCode: "STALE" });
       let blocked = false;
       for (let i = 0; i < 100; i++) {
         const r = await query(
@@ -762,7 +763,8 @@ integration(
         ),
       );
       await blocker.query("COMMIT");
-      assert.equal(await pending, null);
+      const result = await pending;
+      if (action === "completion") assert.equal(result, null);
       const current = (await repo.readInTx(pool!, task.id))!;
       assert.equal(current.status, "running");
       assert.equal(current.finishedAt, null);
@@ -773,6 +775,7 @@ integration(
     }
   },
 );
+}
 
 integration(
   "waiting uses post-lock database time and retains the stored checkpoint",
@@ -1261,6 +1264,49 @@ integration(
     assert.equal(await repo.claimInTx(pool!, expired.id), null);
   },
 );
+
+for (const [name, attempt, prequeue, status] of [
+  ["claim", (id: string) => repo.claimInTx(pool!, id), false, "running"],
+  ["queue claim", async (id: string) =>
+    (await repo.claimQueuedInTx(pool!, id, new Map([["test", 3]]))).task, true, "running"],
+  ["dispatch reservation", (id: string) => repo.reserveDispatchInTx(pool!, id), false, "queued"],
+] as const) {
+  integration(`${name} sees a due schedule committed while it waits for the Task`, async () => {
+    const task = await create();
+    if (prequeue) assert.ok(await repo.reserveDispatchInTx(pool!, task.id));
+    await query(
+      `UPDATE "${schema}".queue_tasks SET next_run_at=clock_timestamp()+interval '1 hour' WHERE id=$1`,
+      [task.id],
+    );
+    const blocker = await pool!.connect();
+    let pending: ReturnType<typeof attempt> | undefined;
+    try {
+      await blocker.query("BEGIN");
+      const pid = (await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await blocker.query(
+        `UPDATE "${schema}".queue_tasks SET next_run_at=clock_timestamp() WHERE id=$1`,
+        [task.id],
+      );
+      pending = attempt(task.id);
+      let blocked = false;
+      for (let i = 0; i < 100 && !blocked; i++) {
+        const check = await query(
+          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))) AS blocked",
+          [pid],
+        );
+        blocked = check.rows[0].blocked;
+        if (!blocked) await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.equal(blocked, true);
+      await blocker.query("COMMIT");
+      assert.equal((await pending)?.status ?? null, status);
+    } finally {
+      await blocker.query("ROLLBACK");
+      await Promise.allSettled([pending]);
+      blocker.release();
+    }
+  });
+}
 
 integration(
   "ID-only queue claims apply individual failure budgets and report unsupported types",

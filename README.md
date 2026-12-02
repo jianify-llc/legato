@@ -4,7 +4,7 @@ Legato provides checkpointable task execution using PostgreSQL as the owner of l
 
 Each claim is a slice (`run_attempts`); voluntary yields do not spend the failure budget. The soft deadline is 12 minutes and the hard deadline is 14 minutes. `execution_ms` sums settled owned slices; task elapsed time derives from creation to finish, and initial queue time from creation to first start. A legacy unknown execution duration stays null. `acceptLateSuccessInTx` is reserved for an independently verified external receipt and cannot replace the checkpoint.
 
-The runner renews every 60 seconds; the default lease lasts 180 seconds from acquisition or its last confirmed renewal, subject to the hard deadline. The runner signals cancellation but cannot forcibly stop arbitrary JavaScript or external work. Database lease and deadline checks fence late ordinary writes. `renewInTx` returns the new lease expiry or `null` when the current owner cannot renew. Domain handlers must cooperate with the budget and pick safe continuation boundaries. A Standard fallback should only begin when its timeout and closing reserve fit in the remaining soft budget.
+The runner signals cancellation but cannot forcibly stop arbitrary JavaScript or external work. Database lease and deadline checks fence late ordinary writes. `renewInTx` returns the new lease expiry or `null` when the current owner cannot renew. Domain handlers must cooperate with the budget and pick safe continuation boundaries. A Standard fallback should only begin when its timeout and closing reserve fit in the remaining soft budget.
 
 Automatic continuation applies to Queue tasks. Inline tasks remain single invocations with caller-owned receipt recovery; yielding an inline task is rejected instead of leaving an unconsumable pending task.
 
@@ -25,3 +25,7 @@ The package has not yet been published. From a local checkout, use `pnpm install
 Follow the [Jianify development guide](https://github.com/jianify-llc/Jianify-LLC/blob/main/docs/engineering/development.md) for code review, testing and long-running handoffs.
 
 Run `pnpm check`, `pnpm build`, and `LEGATO_TEST_DATABASE_URL=<isolated-postgres-url> pnpm test`. Integration tests create and drop an isolated schema in that database; the configured account needs schema creation privileges. Without the URL, database tests are skipped. The tests use synthetic data and do not call paid providers.
+
+## Consumer defaults
+
+The unified `0.1.1-mvp.1` candidate keeps `queue.14` defaults: a 60-second lease and a 20-second renewal interval. Luvel currently uses `queue.14`, explicitly sets a 5-minute lease on claim and renewal, and uses the runner’s 20-second interval; upgrading preserves those timings. Memoia currently uses `renew.6`, whose defaults are a 180-second lease and a 60-second interval; upgrading without consumer changes changes its timings to 60 and 20 seconds respectively. Both remain bounded by the hard slice deadline. These are package defaults, not a change to either consumer’s existing configuration.
