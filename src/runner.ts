@@ -77,6 +77,12 @@ export async function runSlice<T>(options: SliceOptions<T>): Promise<T> {
   };
   let hardTimer: ReturnType<typeof setTimeout> | undefined;
   let timingOut: Promise<void> | undefined;
+  const stopTimers = () => {
+    stopped = true;
+    clearTimeout(heartbeat);
+    clearTimeout(expiry);
+    clearTimeout(hardTimer);
+  };
   const settleTimeout = () => {
     timingOut ??= Promise.resolve().then(options.onTimeout);
     return timingOut;
@@ -92,6 +98,7 @@ export async function runSlice<T>(options: SliceOptions<T>): Promise<T> {
       hardTimer = setTimeout(
         () => {
           const error = new TaskTimeout();
+          stopTimers();
           controller.abort(error);
           // Revocation uses an independent database operation, never the aborted handler's connection.
           settleTimeout().then(() => reject(error), reject);
@@ -112,17 +119,19 @@ export async function runSlice<T>(options: SliceOptions<T>): Promise<T> {
     if (error instanceof TaskTimeout || Date.now() >= budget.hardDeadlineAt) {
       const timeoutError =
         error instanceof TaskTimeout ? error : new TaskTimeout();
+      stopTimers();
       controller.abort(timeoutError);
       await settleTimeout();
       throw timeoutError;
     }
     throw error;
   } finally {
-    stopped = true;
-    clearTimeout(heartbeat);
-    clearTimeout(expiry);
-    clearTimeout(hardTimer);
-    await renewing;
-    await timingOut;
+    stopTimers();
+    if (timingOut) {
+      // A late renewal cannot restart timers; still observe a failing error callback.
+      void renewing?.catch(() => {});
+    } else {
+      await renewing;
+    }
   }
 }
