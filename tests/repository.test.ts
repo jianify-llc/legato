@@ -957,6 +957,24 @@ integration(
   },
 );
 
+integration("expired inline tasks are not reclaimed into the queue", async () => {
+  const soft = new TaskRepository<string>(schema, "uuid", { finishAfterHeartbeatExpiry: true });
+  const task = (await soft.createInTx(pool!, {
+    requestKey: crypto.randomUUID(),
+    businessKey: "inline-reclaim",
+    type: "test",
+    bizParams: {},
+    executionMode: "inline",
+  }))!;
+  const running = (await soft.claimInTx(pool!, task.id, { executionMode: "inline" }))!;
+  await query(`UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`, [task.id]);
+  const before = await soft.readInTx(pool!, task.id);
+  assert.equal(await soft.reclaimExpiredInTx(pool!, task.id, running.leaseId!), null);
+  assert.deepEqual(await soft.readInTx(pool!, task.id), before);
+  assert.equal(before?.status, "running");
+  assert.equal(before?.leaseId, running.leaseId);
+});
+
 integration(
   "cancellation clears private progress, revokes the old owner, and settles only once",
   async () => {

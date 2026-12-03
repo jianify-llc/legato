@@ -603,12 +603,12 @@ export class TaskRepository<I extends TaskId = string> {
     return this.fail(tx, id, leaseId, failure, policy, true,
       revocation ? { expectedType: revocation.type, revocation } : undefined);
   }
-  /** Reclaim only the expired owner observed by a scanner, without spending failure budget. */
+  /** Reclaim an expired queue owner observed by a scanner, without spending failure budget. */
   async reclaimExpiredInTx(tx: Sql, id: I, owner: string) {
     return this.one(tx,
       `UPDATE ${this.table} AS t SET status='pending',next_run_at=clock_timestamp(),
       execution_ms=${this.elapsed(true)},lease_id=NULL,lease_expires_at=NULL,started_at=NULL,next_dispatch_at=NULL,updated_at=clock_timestamp()
-      WHERE ${this.runningOwner()} AND t.lease_expires_at<=clock_timestamp() RETURNING ${this.projection()}`,
+      WHERE ${this.runningOwner()} AND t.execution_mode='queue' AND t.lease_expires_at<=clock_timestamp() RETURNING ${this.projection()}`,
       [id, owner]);
   }
   async reserveDispatchInTx(tx: Sql, id: I, limit?: number | null) {
