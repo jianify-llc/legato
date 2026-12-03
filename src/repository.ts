@@ -36,7 +36,6 @@ const names = [
   "request_key",
   "business_key",
   "type",
-  "execution_mode",
   "user_id",
   "operation_id",
   "biz_params",
@@ -235,7 +234,6 @@ export class TaskRepository<I extends TaskId = string> {
       "biz_params",
       "user_id",
       "operation_id",
-      "execution_mode",
       "execution_state",
       "next_run_at",
       "expires_at",
@@ -248,7 +246,6 @@ export class TaskRepository<I extends TaskId = string> {
       JSON.stringify(input.bizParams),
       input.userId ?? null,
       input.operationId ?? null,
-      input.executionMode ?? "queue",
       checkpoint(input.executionState ?? null),
       input.nextRunAt ?? null,
       input.expiresAt ?? null,
@@ -259,7 +256,7 @@ export class TaskRepository<I extends TaskId = string> {
       values.push(input.id);
     }
     const binds = values.map((_, i) =>
-      i === 8
+      i === 7
         ? `COALESCE($${i + 1}::timestamptz,clock_timestamp())`
         : `$${i + 1}`,
     );
@@ -286,19 +283,18 @@ export class TaskRepository<I extends TaskId = string> {
   }
   async claimInTx(tx: Sql, id: I, options: ClaimOptions = {}) {
     const candidate = `t.id=$1 AND t.status=ANY($4::text[]) AND t.lease_id IS NULL
-      AND ($5::text IS NULL OR t.type=$5) AND ($6::text IS NULL OR t.execution_mode=$6)`;
-    const eligible = `($7::integer IS NULL OR ${failureCountSql("locked")}<$7)
+      AND ($5::text IS NULL OR t.type=$5)`;
+    const eligible = `($6::integer IS NULL OR ${failureCountSql("locked")}<$6)
       AND ${this.claimTimeCondition("locked")}`;
     const values = [
       ...this.claimParameters(id, options.leaseMs ?? TASK_LEASE_MS),
       options.statuses ?? ["pending", "queued", "retry_wait"],
       options.type ?? null,
-      options.executionMode ?? null,
       options.limit ?? null,
     ];
     if (this.policy.finishAfterHeartbeatExpiry)
       return this.one(tx, `${this.claimUpdate()} WHERE ${candidate}
-        AND ($7::integer IS NULL OR ${failureCountSql()}<$7)
+        AND ($6::integer IS NULL OR ${failureCountSql()}<$6)
         AND ${this.claimTimeCondition("t")} RETURNING ${this.projection()}`, values);
     return this.oneAfterLock(
       tx,
@@ -330,7 +326,7 @@ export class TaskRepository<I extends TaskId = string> {
        ), legato_locked AS MATERIALIZED (
          SELECT t.id, t.next_run_at, t.expires_at, t.fail_reasons, policy.failure_limit FROM ${this.table} AS t
          JOIN claim_types AS policy ON policy.type=t.type
-         WHERE t.id=$1 AND t.status='queued' AND t.execution_mode='queue' AND t.lease_id IS NULL
+         WHERE t.id=$1 AND t.status='queued' AND t.lease_id IS NULL
            AND (t.expires_at IS NULL OR t.expires_at>statement_timestamp())
          FOR NO KEY UPDATE OF t
        ), legato_clock AS MATERIALIZED (
@@ -338,7 +334,6 @@ export class TaskRepository<I extends TaskId = string> {
        ), claimed AS (${update}), unsupported AS (
          SELECT t.type FROM ${this.table} AS t
          WHERE NOT EXISTS (SELECT 1 FROM claimed) AND t.id=$1 AND t.status='queued'
-           AND t.execution_mode='queue'
            AND (t.expires_at IS NULL OR t.expires_at>statement_timestamp())
            AND NOT EXISTS (SELECT 1 FROM claim_types WHERE claim_types.type=t.type)
        )
@@ -405,7 +400,7 @@ export class TaskRepository<I extends TaskId = string> {
     const delay = options?.minimumDelayMs;
     if (delay !== undefined && (!Number.isSafeInteger(delay) || delay < 0))
       throw new RangeError("Minimum yield delay must be a non-negative integer");
-    const candidate = `${this.runningOwner()} AND t.execution_mode='queue'
+    const candidate = `${this.runningOwner()}
       AND ($10::text IS NULL OR t.type=$10)`;
     const direct = !!this.policy.finishAfterHeartbeatExpiry;
     const predicate = (row: string) => direct ? "TRUE" : this.unexpiredLease(row);
@@ -539,7 +534,7 @@ export class TaskRepository<I extends TaskId = string> {
       ? `(SELECT CASE WHEN ${hardExpired} THEN $15::text ELSE $3::text END FROM legato_locked AS locked)`
       : "$3::text";
     const count = `${failureCountSql()}+1`;
-    const again = `$4 AND execution_mode='queue' AND ($5::integer IS NULL OR ${count}<$5)`;
+    const again = `$4 AND ($5::integer IS NULL OR ${count}<$5)`;
     const next = `greatest(clock_timestamp()+($6::double precision[])[least(array_length($6::double precision[],1),${count})]*interval '1 minute',COALESCE($7::timestamptz,clock_timestamp()))`;
     const retry = `${again} AND (expires_at IS NULL OR ${next}<expires_at)`;
     return this.oneOwnedWrite(!!finishAfterExpiry,
@@ -608,7 +603,7 @@ export class TaskRepository<I extends TaskId = string> {
     return this.one(tx,
       `UPDATE ${this.table} AS t SET status='pending',next_run_at=clock_timestamp(),
       execution_ms=${this.elapsed(true)},lease_id=NULL,lease_expires_at=NULL,started_at=NULL,next_dispatch_at=NULL,updated_at=clock_timestamp()
-      WHERE ${this.runningOwner()} AND t.execution_mode='queue' AND t.lease_expires_at<=clock_timestamp() RETURNING ${this.projection()}`,
+      WHERE ${this.runningOwner()} AND t.lease_expires_at<=clock_timestamp() RETURNING ${this.projection()}`,
       [id, owner]);
   }
   async reserveDispatchInTx(tx: Sql, id: I, limit?: number | null) {
@@ -616,7 +611,7 @@ export class TaskRepository<I extends TaskId = string> {
       return this.one(tx, `UPDATE ${this.table} AS t SET status='queued',dispatch_attempts=t.dispatch_attempts+1,
         dispatch_failures=t.dispatch_failures+1,last_dispatch_attempt_at=date_trunc('milliseconds',clock_timestamp()),
         next_dispatch_at=clock_timestamp()+interval '1 minute',updated_at=clock_timestamp()
-        WHERE t.id=$1 AND t.execution_mode='queue' AND t.status IN ('pending','queued','retry_wait')
+        WHERE t.id=$1 AND t.status IN ('pending','queued','retry_wait')
           AND t.lease_id IS NULL AND ${this.claimTimeCondition("t")}
           AND (t.next_dispatch_at IS NULL OR t.next_dispatch_at<=clock_timestamp())
           AND ($2::integer IS NULL OR ${failureCountSql()}<$2)
@@ -636,7 +631,7 @@ export class TaskRepository<I extends TaskId = string> {
       `WITH legato_locked AS MATERIALIZED (
          SELECT t.id, t.type, t.status, t.next_run_at, t.next_dispatch_at, t.expires_at, t.fail_reasons
          FROM ${this.table} AS t
-         WHERE t.id=$1 AND t.execution_mode='queue' AND t.status IN ('pending','queued','retry_wait')
+         WHERE t.id=$1 AND t.status IN ('pending','queued','retry_wait')
            AND t.lease_id IS NULL AND (t.expires_at IS NULL OR t.expires_at>statement_timestamp())
          FOR NO KEY UPDATE OF t
        ), legato_dispatch AS MATERIALIZED (
@@ -679,8 +674,7 @@ export class TaskRepository<I extends TaskId = string> {
     maxFailures: number | null,
     codes: { expired: string; exhausted: string },
   ) {
-    const limit = "CASE WHEN t.execution_mode='inline' THEN 1 ELSE $5::integer END";
-    const exhausted = `CASE WHEN (${limit}) IS NULL THEN false ELSE ${failureCountSql()} >= (${limit}) END`;
+    const exhausted = `CASE WHEN $5::integer IS NULL THEN false ELSE ${failureCountSql()} >= $5::integer END`;
     return this.one(
       tx,
       `UPDATE ${this.table} AS t SET status='failed',

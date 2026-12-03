@@ -20,7 +20,6 @@ export interface TaskRecord<I extends TaskId = TaskId> {
   requestKey: string;
   businessKey: string;
   type: string;
-  executionMode: "queue" | "inline";
   userId: string | null;
   operationId: number | null;
   bizParams: Json;
@@ -65,7 +64,6 @@ export interface Failure {
 }
 export interface ClaimOptions {
   type?: string;
-  executionMode?: "queue" | "inline";
   statuses?: readonly ("pending" | "queued" | "retry_wait")[];
   limit?: number | null;
   leaseMs?: number;
@@ -91,7 +89,6 @@ export interface TaskInput<I extends TaskId = TaskId> {
   userId?: string | null;
   operationId?: number | null;
   retryOfTaskId?: I | null;
-  executionMode?: "queue" | "inline";
   executionState?: Json | null;
   nextRunAt?: Date | string;
   expiresAt?: Date | null;

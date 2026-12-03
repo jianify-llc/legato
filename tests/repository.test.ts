@@ -931,49 +931,6 @@ integration(
   },
 );
 
-integration(
-  "inline tasks cannot yield into an orphaned pending queue state",
-  async () => {
-    const task = (await repo.createInTx(pool!, {
-      requestKey: crypto.randomUUID(),
-      businessKey: "inline",
-      type: "test",
-      bizParams: {},
-      executionMode: "inline",
-    }))!;
-    const running = (await repo.claimInTx(pool!, task.id, {
-      executionMode: "inline",
-    }))!;
-    assert.equal(
-      await repo.yieldInTx(pool!, task.id, running.leaseId!, { step: 1 }),
-      null,
-    );
-    assert.equal((await repo.readInTx(pool!, task.id))?.status, "running");
-    assert.ok(
-      await repo.completeInTx(pool!, task.id, running.leaseId!, {
-        resultCode: "OK",
-      }),
-    );
-  },
-);
-
-integration("expired inline tasks are not reclaimed into the queue", async () => {
-  const soft = new TaskRepository<string>(schema, "uuid", { finishAfterHeartbeatExpiry: true });
-  const task = (await soft.createInTx(pool!, {
-    requestKey: crypto.randomUUID(),
-    businessKey: "inline-reclaim",
-    type: "test",
-    bizParams: {},
-    executionMode: "inline",
-  }))!;
-  const running = (await soft.claimInTx(pool!, task.id, { executionMode: "inline" }))!;
-  await query(`UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`, [task.id]);
-  const before = await soft.readInTx(pool!, task.id);
-  assert.equal(await soft.reclaimExpiredInTx(pool!, task.id, running.leaseId!), null);
-  assert.deepEqual(await soft.readInTx(pool!, task.id), before);
-  assert.equal(before?.status, "running");
-  assert.equal(before?.leaseId, running.leaseId);
-});
 
 integration(
   "cancellation clears private progress, revokes the old owner, and settles only once",

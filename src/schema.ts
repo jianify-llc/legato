@@ -51,10 +51,6 @@ function columns() {
       .unique("queue_tasks_request_key_key"),
     businessKey: text("business_key").notNull(),
     type: varchar("type", { length: 64 }).notNull(),
-    executionMode: varchar("execution_mode", { length: 8 })
-      .$type<"queue" | "inline">()
-      .notNull()
-      .default("queue"),
     userId: uuid("user_id"),
     operationId: bigint("operation_id", { mode: "number" }),
     bizParams: jsonb("biz_params").$type<Json>().notNull(),
@@ -105,7 +101,6 @@ export function taskConstraints(t: {
       "queue_task_status",
       sql`${t.status} IN ('pending','queued','running','succeeded','retry_wait','failed','manual')`,
     ),
-    check("queue_task_mode", sql`${t.executionMode} IN ('queue','inline')`),
     check("queue_task_rounds", sql`${t.runAttempts}>=0`),
     check(
       "queue_task_execution_ms",
