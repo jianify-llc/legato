@@ -291,10 +291,6 @@ const writesAfterRenewal = [
     repo.failInTx(client, id, lease, failure, policy, {
       checkpoint: { previous: { step: 1 }, next: { step: 2 } },
     }), "retry_wait"],
-  ["scoped revocation", (client: pg.PoolClient, id: string, lease: string) =>
-    repo.revokeInTx(client, id, failure, policy, {
-      leaseId: lease, type: "test", userId: null, timeoutCode: "HARD_TIMEOUT",
-    }), undefined],
   ["migration pause", (client: pg.PoolClient, id: string) =>
     repo.stopForMigrationInTx(client, id), undefined],
 ] as const;
@@ -469,7 +465,7 @@ integration("waiting settlement prioritizes exhausted failure budget over expiry
   assert.deepEqual(settled?.lastFailure, waiting.lastFailure);
 });
 
-integration("scoped revocation classifies the expiry after waiting and matches the actual task", async () => {
+integration("scoped revocation classifies the expiry at evaluation and matches the actual task", async () => {
   const running = await claim((await create()).id);
   const scope = {
     leaseId: running.leaseId!, type: running.type, userId: null, timeoutCode: "HARD_TIMEOUT",
@@ -503,15 +499,62 @@ integration("scoped revocation classifies the expiry after waiting and matches t
       await blocker.query("SELECT pg_sleep(greatest(0,extract(epoch FROM ($1::timestamptz-clock_timestamp())))+0.02)", [timing.deadline]);
     });
     const expired = await pending;
-    assert.equal(expired?.resultCode, "HARD_TIMEOUT");
+    // UPDATE can evaluate its target before a lock-only wait crosses the hard deadline.
+    assert.equal(expired?.resultCode, "TIMEOUT");
     assert.equal(expired?.failureCount, 1);
     const { rows: [stored] } = await query(`SELECT fail_reasons FROM "${schema}".queue_tasks WHERE id=$1`, [running.id]);
-    assert.equal(stored.fail_reasons[0].resultCode, "HARD_TIMEOUT");
+    assert.equal(stored.fail_reasons[0].resultCode, "TIMEOUT");
     assert.equal(await repo.revokeInTx(pool!, running.id, failure, policy, scope), null);
   } finally {
     if (pending) await Promise.allSettled([pending]);
     writer.release();
   }
+});
+
+integration("scoped revocation rechecks a heartbeat committed while waiting", async () => {
+  const running = await claim((await create()).id);
+  await query(`UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`, [running.id]);
+  const writer = await pool!.connect();
+  let pending: Promise<TaskRecord<string> | null> | undefined;
+  try {
+    const pid = (await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+    await tx(async (owner) => {
+      await owner.query(`UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp()+interval '1 minute' WHERE id=$1`, [running.id]);
+      pending = repo.revokeInTx(writer, running.id, failure, policy, {
+        leaseId: running.leaseId!, type: running.type, userId: null, timeoutCode: "HARD_TIMEOUT",
+      });
+      let blocked = false;
+      for (let i = 0; i < 100 && !blocked; i++) {
+        const result = await query("SELECT cardinality(pg_blocking_pids($1))>0 AS blocked FROM pg_sleep(0.005)", [pid]);
+        blocked = result.rows[0].blocked;
+      }
+      assert.equal(blocked, true);
+    });
+    assert.equal(await pending, null);
+    assert.equal((await repo.readInTx(pool!, running.id))?.status, "running");
+  } finally {
+    if (pending) await Promise.allSettled([pending]);
+    writer.release();
+  }
+});
+
+integration("scoped revocation rejects a stale checkpoint without consuming a failure", async () => {
+  const running = await claim((await create()).id);
+  await query(`UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp(), execution_state=$2::jsonb WHERE id=$1`,
+    [running.id, JSON.stringify({ stage: "generated" })]);
+  const scope = {
+    leaseId: running.leaseId!, type: running.type, userId: null,
+    timeoutCode: "HARD_TIMEOUT", expectedCheckpoint: { stage: "generate" },
+  };
+  assert.equal(await repo.revokeInTx(pool!, running.id, failure, policy, scope), null);
+  const current = await repo.readInTx(pool!, running.id);
+  assert.equal(current?.status, "running");
+  assert.equal(current?.failureCount, 0);
+  const revoked = await repo.revokeInTx(pool!, running.id, failure, policy, {
+    ...scope, expectedCheckpoint: { stage: "generated" },
+  });
+  assert.equal(revoked?.status, "retry_wait");
+  assert.equal(revoked?.failureCount, 1);
 });
 
 integration("claim reads the actual schedule after a competing write", async () => {

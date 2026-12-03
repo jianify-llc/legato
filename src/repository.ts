@@ -30,6 +30,7 @@ type ScopedRevocation = {
   type: string;
   userId: string | null;
   timeoutCode: string;
+  expectedCheckpoint?: Json | null;
 };
 const names = [
   "id",
@@ -519,10 +520,11 @@ export class TaskRepository<I extends TaskId = string> {
     const scope = revoked
       ? "t.type=$13 AND t.user_id IS NOT DISTINCT FROM $14::uuid"
       : "($13::text IS NULL OR t.type=$13)";
-    const candidate = `${ownerCandidate} AND ${scope}`;
+    const checkpointParam = this.policy.finishAfterHeartbeatExpiry ? "$15" : "$16";
+    const candidate = `${ownerCandidate} AND ${scope}${revoked ? " AND t.status='running'" : ""}${revoked?.expectedCheckpoint !== undefined ? ` AND ${checkpointMatches(checkpointParam, "t")}` : ""}`;
     const progress = completion?.checkpoint;
     const nextCheckpoint = progress?.next;
-    const hardExpired = `locked.started_at+${HARD_SLICE_MS}*interval '1 millisecond'<=clock_timestamp()`;
+    const hardExpired = `${revoked ? "t" : "locked"}.started_at+${HARD_SLICE_MS}*interval '1 millisecond'<=clock_timestamp()`;
     const finishAfterExpiry = this.policy.finishAfterHeartbeatExpiry && !expired;
     const eligible = (row: string) => expired
       ? this.policy.finishAfterHeartbeatExpiry
@@ -531,13 +533,13 @@ export class TaskRepository<I extends TaskId = string> {
       : `${finishAfterExpiry ? "TRUE" : this.unexpiredLease(row)}${progress ? ` AND ${checkpointMatches("$14", row)}` : ""}`;
     const useTimeoutCode = revoked && !this.policy.finishAfterHeartbeatExpiry;
     const code = useTimeoutCode
-      ? `(SELECT CASE WHEN ${hardExpired} THEN $15::text ELSE $3::text END FROM legato_locked AS locked)`
+      ? `(CASE WHEN ${hardExpired} THEN $15::text ELSE $3::text END)`
       : "$3::text";
     const count = `${failureCountSql()}+1`;
     const again = `$4 AND ($5::integer IS NULL OR ${count}<$5)`;
     const next = `greatest(clock_timestamp()+($6::double precision[])[least(array_length($6::double precision[],1),${count})]*interval '1 minute',COALESCE($7::timestamptz,clock_timestamp()))`;
     const retry = `${again} AND (expires_at IS NULL OR ${next}<expires_at)`;
-    return this.oneOwnedWrite(!!finishAfterExpiry,
+    return this.oneOwnedWrite(!!finishAfterExpiry || !!revoked,
       tx,
       `UPDATE ${this.table} AS t SET
       status=CASE WHEN $8 THEN 'manual' WHEN ${retry} THEN 'retry_wait' ELSE 'failed' END,
@@ -563,7 +565,7 @@ export class TaskRepository<I extends TaskId = string> {
         JSON.stringify(completion?.result ?? null),
         completion?.expectedType ?? null,
         ...(revoked
-          ? [revoked.userId, ...(useTimeoutCode ? [revoked.timeoutCode] : [])]
+          ? [revoked.userId, ...(useTimeoutCode ? [revoked.timeoutCode] : []), ...(revoked.expectedCheckpoint !== undefined ? [checkpoint(revoked.expectedCheckpoint)] : [])]
           : progress
             ? [
                 checkpoint(progress.previous),
