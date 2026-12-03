@@ -22,7 +22,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "verify": ": \"${LEGATO_TEST_DATABASE_URL:?Set LEGATO_TEST_DATABASE_URL to an isolated PostgreSQL database}\" && pnpm check && pnpm build && pnpm test"
   },
   "peerDependencies": {
     "drizzle-orm": ">=0.45.4 <0.46"

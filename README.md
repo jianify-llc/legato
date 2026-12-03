@@ -26,8 +26,10 @@ Use the repository root on `feature/mvp` for daily development.
 
 Follow the [Jianify development guide](https://github.com/jianify-llc/Jianify-LLC/blob/main/docs/engineering/development.md) for code review, testing and long-running handoffs.
 
-Run `pnpm check`, `pnpm build`, and `LEGATO_TEST_DATABASE_URL=<isolated-postgres-url> pnpm test`. Integration tests create and drop an isolated schema in that database; the configured account needs schema creation privileges. Without the URL, database tests are skipped. The tests use synthetic data and do not call paid providers.
+Before merging a lease change or packaging Legato, set `LEGATO_TEST_DATABASE_URL` to an isolated PostgreSQL database and run `pnpm verify`. It requires the URL, then type-checks, builds and runs the full suite, including renewal and lock contention. The test account needs permission to create and drop a schema. For a quick test run, `pnpm test` skips database tests when the URL is unset.
 
 ## Consumer defaults
+
+When upgrading a vendored archive in Luvel or Memoia, include `Legato <source commit SHA> → <package version>` in the consumer commit body. Use the Legato commit that was built for that archive. Commit the archive and the corresponding dependency and lockfile updates together.
 
 The unified `0.1.1-mvp.1` candidate keeps `queue.14` defaults: a 60-second lease and a 20-second renewal interval. Luvel currently uses `queue.14`, explicitly sets a 5-minute lease on claim and renewal, and uses the runner’s 20-second interval; upgrading preserves those timings. Memoia currently uses `renew.6`, whose defaults are a 180-second lease and a 60-second interval; upgrading without consumer changes changes its timings to 60 and 20 seconds respectively. Both remain bounded by the hard slice deadline. These are package defaults, not a change to either consumer’s existing configuration.
