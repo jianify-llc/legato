@@ -209,6 +209,12 @@ export class TaskRepository<I extends TaskId = string> {
     owner: string,
     lock = false,
   ): Promise<TaskRecord<I>> {
+    if (this.policy.finishAfterHeartbeatExpiry) {
+      const row = await this.one(tx, `SELECT ${this.projection()} FROM ${this.table} t
+        WHERE ${this.runningOwner()}${lock ? " FOR UPDATE" : ""}`, [id, owner]);
+      if (!row) throw new TaskLeaseLost();
+      return row;
+    }
     const statement = lock
       ? `WITH legato_locked AS MATERIALIZED (
            SELECT t.* FROM ${this.table} t WHERE ${this.runningOwner()} FOR UPDATE
@@ -283,16 +289,21 @@ export class TaskRepository<I extends TaskId = string> {
       AND ($5::text IS NULL OR t.type=$5) AND ($6::text IS NULL OR t.execution_mode=$6)`;
     const eligible = `($7::integer IS NULL OR ${failureCountSql("locked")}<$7)
       AND ${this.claimTimeCondition("locked")}`;
+    const values = [
+      ...this.claimParameters(id, options.leaseMs ?? TASK_LEASE_MS),
+      options.statuses ?? ["pending", "queued", "retry_wait"],
+      options.type ?? null,
+      options.executionMode ?? null,
+      options.limit ?? null,
+    ];
+    if (this.policy.finishAfterHeartbeatExpiry)
+      return this.one(tx, `${this.claimUpdate()} WHERE ${candidate}
+        AND ($7::integer IS NULL OR ${failureCountSql()}<$7)
+        AND ${this.claimTimeCondition("t")} RETURNING ${this.projection()}`, values);
     return this.oneAfterLock(
       tx,
       `${this.claimUpdate()} WHERE ${this.lockedRowWhere(eligible)} RETURNING ${this.projection()}`,
-      [
-        ...this.claimParameters(id, options.leaseMs ?? TASK_LEASE_MS),
-        options.statuses ?? ["pending", "queued", "retry_wait"],
-        options.type ?? null,
-        options.executionMode ?? null,
-        options.limit ?? null,
-      ],
+      values,
       "id, fail_reasons, next_run_at, expires_at",
       candidate,
     );
@@ -349,13 +360,15 @@ export class TaskRepository<I extends TaskId = string> {
   async renewInTx(tx: Sql, id: I, owner: string, leaseMs = TASK_LEASE_MS): Promise<Date | null> {
     if (!Number.isSafeInteger(leaseMs) || leaseMs <= 0)
       throw new RangeError("Invalid task lease duration");
-    const expiry = this.policy.finishAfterHeartbeatExpiry ? "clock_timestamp()+$3*interval '1 millisecond'" : `least(clock_timestamp()+$3*interval '1 millisecond',started_at+${HARD_SLICE_MS}*interval '1 millisecond')`;
+    const direct = this.policy.finishAfterHeartbeatExpiry;
+    const extended = "clock_timestamp()+$3*interval '1 millisecond'";
+    const expiry = direct ? extended : `least(${extended},started_at+${HARD_SLICE_MS}*interval '1 millisecond')`;
     const update = `UPDATE ${this.table} AS t
       SET lease_expires_at=${expiry},
         updated_at=clock_timestamp()
-      WHERE ${this.lockedRowWhere()} RETURNING t.lease_expires_at`;
+      WHERE ${direct ? this.runningOwner() : this.lockedRowWhere()} RETURNING t.lease_expires_at`;
     const { rows: [row] } = await tx.query<{ lease_expires_at: Date | string }>(
-      this.afterLockSql(update, leaseTimes, this.runningOwner()),
+      direct ? update : this.afterLockSql(update, leaseTimes, this.runningOwner()),
       [id, owner, leaseMs],
     );
     return row ? new Date(row.lease_expires_at) : null;
@@ -515,7 +528,7 @@ export class TaskRepository<I extends TaskId = string> {
     const progress = completion?.checkpoint;
     const nextCheckpoint = progress?.next;
     const hardExpired = `locked.started_at+${HARD_SLICE_MS}*interval '1 millisecond'<=clock_timestamp()`;
-    const finishAfterExpiry = this.policy.finishAfterHeartbeatExpiry && !expired && (failure.manual || !failure.retryable);
+    const finishAfterExpiry = this.policy.finishAfterHeartbeatExpiry && !expired;
     const eligible = (row: string) => expired
       ? this.policy.finishAfterHeartbeatExpiry
         ? `(${row}.lease_expires_at<=clock_timestamp())`
@@ -599,6 +612,15 @@ export class TaskRepository<I extends TaskId = string> {
       [id, owner]);
   }
   async reserveDispatchInTx(tx: Sql, id: I, limit?: number | null) {
+    if (this.policy.finishAfterHeartbeatExpiry)
+      return this.one(tx, `UPDATE ${this.table} AS t SET status='queued',dispatch_attempts=t.dispatch_attempts+1,
+        dispatch_failures=t.dispatch_failures+1,last_dispatch_attempt_at=date_trunc('milliseconds',clock_timestamp()),
+        next_dispatch_at=clock_timestamp()+interval '1 minute',updated_at=clock_timestamp()
+        WHERE t.id=$1 AND t.execution_mode='queue' AND t.status IN ('pending','queued','retry_wait')
+          AND t.lease_id IS NULL AND ${this.claimTimeCondition("t")}
+          AND (t.next_dispatch_at IS NULL OR t.next_dispatch_at<=clock_timestamp())
+          AND ($2::integer IS NULL OR ${failureCountSql()}<$2)
+        RETURNING ${this.projection()}`, [id, limit ?? null]);
     const reservation = await this.reserveDispatchByTypeInTx(tx, id, new Map(), limit ?? null);
     return reservation?.task ?? null;
   }
@@ -672,14 +694,16 @@ export class TaskRepository<I extends TaskId = string> {
     );
   }
   /** Explicit recovery resets only the failure budget; audit history and slice/time totals stay intact. */
-  async recoverInTx(tx: Sql, id: I) {
+  async recoverInTx(tx: Sql, id: I, expected?: Pick<TaskRecord<I>, "status" | "runAttempts">) {
     return this.one(
       tx,
       `UPDATE ${this.table} AS t SET status='pending',finished_at=NULL,next_run_at=clock_timestamp(),next_dispatch_at=NULL,
       fail_reasons=fail_reasons||jsonb_build_array(jsonb_build_object('failedAt',to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'runAttempt',0,'phase','scheduling','resultCode','${TASK_RECOVERED}','diagnostics','[]'::jsonb,'failureCount',0)),
       result_code='${TASK_RECOVERED}',updated_at=clock_timestamp()
-      WHERE id=$1 AND status IN ('failed','manual') AND lease_id IS NULL RETURNING ${this.projection()}`,
-      [id],
+      WHERE id=$1 AND status IN ('failed','manual') AND lease_id IS NULL
+      ${expected ? "AND status=$2 AND run_attempts=$3" : ""}
+      RETURNING ${this.projection()}`,
+      expected ? [id, expected.status, expected.runAttempts] : [id],
     );
   }
   /** Domain-authorized decisions on unowned rows; running executions must use the fenced methods instead. */

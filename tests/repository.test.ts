@@ -78,6 +78,32 @@ const integration = (name: string, fn: () => Promise<void>) =>
     fn,
   );
 
+integration("opt-in claims and dispatch reservations have one concurrent winner", async () => {
+  const soft = new TaskRepository<string>(schema, "uuid", { finishAfterHeartbeatExpiry: true });
+  const task = await create();
+  const reservations = await Promise.all(Array.from({ length: 8 }, () => soft.reserveDispatchInTx(pool!, task.id)));
+  assert.equal(reservations.filter(Boolean).length, 1);
+  const claims = await Promise.all(Array.from({ length: 8 }, () => soft.claimInTx(pool!, task.id)));
+  assert.equal(claims.filter(Boolean).length, 1);
+});
+
+integration("recovery does not reset a later failed attempt", async () => {
+  const task = await create();
+  const first = await claim(task.id);
+  const observed = (await repo.failInTx(pool!, task.id, first.leaseId!,
+    { code: "OLD", retryable: true }, { limit: 1, delays: [0] }))!;
+  assert.equal(observed.status, "failed");
+  assert.ok(await repo.recoverInTx(pool!, task.id, observed));
+  const second = await claim(task.id);
+  assert.ok(await repo.failInTx(pool!, task.id, second.leaseId!,
+    { code: "NEW", retryable: false }, policy));
+  assert.equal(await repo.recoverInTx(pool!, task.id, observed), null);
+  const current = (await repo.readInTx(pool!, task.id))!;
+  assert.equal(current.status, "failed");
+  assert.equal(current.lastFailure?.resultCode, "NEW");
+  assert.equal((await repo.recoverInTx(pool!, task.id, current))?.status, "pending");
+});
+
 before(async () => {
   if (!pool) return;
   await query(`CREATE SCHEMA "${schema}"`);
@@ -1541,14 +1567,15 @@ integration("heartbeat-expired completion and reclamation have one winner", asyn
   }
 });
 
-integration("after heartbeat expiry only the owner can report a terminal failure", async () => {
-  const finishing = new TaskRepository<string>(schema, "uuid", { finishAfterHeartbeatExpiry: true });
-  const { id, leaseId } = await claim((await create()).id);
-  await query(`UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp() WHERE id=$1`, [id]);
-  const terminal = { code: "QUOTA_EXCEEDED", retryable: false };
-  assert.equal(await finishing.failInTx(pool!, id, crypto.randomUUID(), terminal, policy), null);
-  assert.equal(await finishing.failInTx(pool!, id, leaseId!, failure, policy), null);
-  assert.equal((await finishing.failInTx(pool!, id, leaseId!, terminal, policy))?.status, "failed");
+integration("after heartbeat expiry the current owner can report a retryable or terminal failure", async () => {
+  const soft = new TaskRepository<string>(schema, "uuid", { finishAfterHeartbeatExpiry: true });
+  for (const retryable of [true, false]) {
+    const { id, leaseId } = await claim((await create()).id);
+    const result = { code: "TEST_FAILURE", retryable };
+    await query(`UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp() WHERE id=$1`, [id]);
+    assert.equal(await soft.failInTx(pool!, id, crypto.randomUUID(), result, policy), null);
+    assert.equal((await soft.failInTx(pool!, id, leaseId!, result, policy))?.status, retryable ? "retry_wait" : "failed");
+  }
 });
 
 integration("computed effects commit when a row lock spans the hard deadline and ownership remains", async () => {
@@ -1616,41 +1643,51 @@ integration("hard-expired publication and interruption have one winner", async (
   }
 });
 
-integration("opt-in renewal and reclaim use current lease and have no hard cutoff", async () => {
+integration("an expired owner can renew until the scanner clears its lease", async () => {
   const soft = new TaskRepository<string>(schema, "uuid", { finishAfterHeartbeatExpiry: true });
-  const task = (await soft.claimInTx(pool!, (await create()).id, { leaseMs: 900_000 }))!;
-  assert.ok(task.leaseExpiresAt!.getTime() - task.startedAt!.getTime() > 840_000);
-  await query(`UPDATE "${schema}".queue_tasks SET started_at=clock_timestamp()-interval '20 minutes',lease_expires_at=clock_timestamp()+interval '1 second' WHERE id=$1`, [task.id]);
-  const writer = await pool!.connect();
-  let pending: Promise<TaskRecord<string> | null> | undefined;
-  try {
-    const pid = (await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-    await tx(async (holder) => {
-      assert.ok(await soft.renewInTx(holder, task.id, task.leaseId!, 180_000));
-      await holder.query("SELECT pg_sleep(1.05)");
-      pending = soft.reclaimExpiredInTx(writer, task.id, task.leaseId!);
-      let blocked = false;
-      for (let i = 0; i < 100 && !blocked; i++) {
-        blocked = (await query("SELECT cardinality(pg_blocking_pids($1))>0 AS blocked FROM pg_sleep(0.005)", [pid])).rows[0].blocked;
-      }
-      assert.ok(blocked);
-    });
-    assert.equal(await pending, null);
-    const renewed = (await soft.readInTx(pool!, task.id))!;
-    assert.equal(renewed.status, "running");
-    assert.ok(renewed.leaseExpiresAt!.getTime() > Date.now());
-    assert.ok(await soft.saveCheckpointInTx(pool!, task.id, task.leaseId!, null, { saved: true }));
-    await query(`UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`, [task.id]);
+  for (const renewFirst of [true, false]) {
+    const task = (await soft.claimInTx(pool!, (await create()).id, { leaseMs: 900_000 }))!;
+    const owner = task.leaseId!;
+    assert.ok(task.leaseExpiresAt!.getTime() - task.startedAt!.getTime() > 840_000);
+    await query(`UPDATE "${schema}".queue_tasks SET started_at=clock_timestamp()-interval '20 minutes',
+      lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`, [task.id]);
+    assert.equal((await soft.assertOwnedInTx(pool!, task.id, owner)).leaseId, owner);
+    assert.ok(await soft.saveCheckpointInTx(pool!, task.id, owner, null, { saved: true }));
     assert.equal(await soft.reclaimExpiredInTx(pool!, task.id, crypto.randomUUID()), null);
-    const reclaimed = (await soft.reclaimExpiredInTx(pool!, task.id, task.leaseId!))!;
-    assert.equal(reclaimed.status, "pending");
-    assert.equal(reclaimed.failureCount, 0);
-    assert.deepEqual(reclaimed.executionState, { saved: true });
-    assert.ok(reclaimed.executionMs! > 840_000);
-    assert.equal(await soft.completeInTx(pool!, task.id, task.leaseId!, { resultCode: "STALE" }), null);
-  } finally {
-    if (pending) await Promise.allSettled([pending]);
-    writer.release();
+    const renew = (db: pg.PoolClient) => soft.renewInTx(db, task.id, owner, 180_000);
+    const reclaim = (db: pg.PoolClient) => soft.reclaimExpiredInTx(db, task.id, owner);
+    const writer = await pool!.connect();
+    try {
+      const pid = (await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const { loser } = await tx(async (holder) => {
+        assert.ok(await (renewFirst ? renew(holder) : reclaim(holder)));
+        const loser = renewFirst ? reclaim(writer) : renew(writer);
+        let blocked = false;
+        for (let i = 0; i < 100 && !blocked; i++) {
+          blocked = (await query("SELECT cardinality(pg_blocking_pids($1))>0 AS blocked FROM pg_sleep(0.005)", [pid])).rows[0].blocked;
+        }
+        assert.ok(blocked);
+        return { loser };
+      });
+      assert.equal(await loser, null);
+    } finally {
+      writer.release();
+    }
+    const row = (await soft.readInTx(pool!, task.id))!;
+    assert.deepEqual(row.executionState, { saved: true });
+    assert.equal(row.failureCount, 0);
+    if (renewFirst) {
+      assert.equal(row.leaseId, owner);
+      assert.ok(row.leaseExpiresAt!.getTime() > Date.now());
+      assert.ok(await soft.completeInTx(pool!, task.id, owner, { resultCode: "SAVED" }));
+    } else {
+      assert.equal(row.status, "pending");
+      assert.ok(row.executionMs! > 840_000);
+      const replacement = (await soft.claimInTx(pool!, task.id))!;
+      assert.notEqual(replacement.leaseId, owner);
+      assert.equal(await soft.renewInTx(pool!, task.id, owner), null);
+      assert.equal(await soft.completeInTx(pool!, task.id, owner, { resultCode: "STALE" }), null);
+    }
   }
 });
 

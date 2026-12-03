@@ -371,32 +371,36 @@ test("renewal errors retain the last confirmed deadline", async (t) => {
   }
 });
 
-test("a missed heartbeat lets computed work finish but prevents another request", async (t) => {
+test("opt-in retries past the last expiry and stops only on confirmed lease loss", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
   let budget!: SliceBudget;
-  let finish!: () => void;
   let renewals = 0;
   const running = runSlice({
-    startedAt: new Date(), leaseExpiresAt: new Date(Date.now() + 60_000),
-    finishAfterHeartbeatExpiry: true,
-    renew: async () => { renewals++; throw new Error("heartbeat unavailable"); },
+    startedAt: new Date(), leaseExpiresAt: new Date(Date.now() + 180_000),
+    renewIntervalMs: 60_000, finishAfterHeartbeatExpiry: true,
+    renew: async () => {
+      renewals++;
+      if (renewals <= 3) throw new Error("heartbeat unavailable");
+      if (renewals === 4) return new Date(Date.now() + 180_000);
+      return null;
+    },
     execute: async (slice) => {
       budget = slice;
-      await new Promise<void>((resolve) => { finish = resolve; });
-      slice.assertActive();
-      return "computed";
+      await new Promise<void>((_, reject) => {
+        slice.signal!.addEventListener("abort", () => reject(slice.signal!.reason), { once: true });
+      });
     },
   });
-  budget.assertCanStartWork();
-  t.mock.timers.tick(20_000);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(renewals, 1);
-  t.mock.timers.tick(40_001);
-  assert.equal(budget.signal?.aborted, false);
-  assert.throws(() => budget.requestTimeout(5_000), TaskYield);
-  assert.throws(() => budget.assertCanFinishRound(), TaskYield);
-  finish();
-  assert.equal(await running, "computed");
+  const lost = assert.rejects(running, TaskLeaseLost);
+  for (let i = 1; i <= 5; i++) {
+    t.mock.timers.tick(60_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(renewals, i);
+    if (i < 5) budget.assertCanStartWork();
+  }
+  await lost;
+  t.mock.timers.tick(180_000);
+  assert.equal(renewals, 5);
 });
 
 test("opt-in runs beyond soft and hard boundaries while renewing through safe persistence", async (t) => {

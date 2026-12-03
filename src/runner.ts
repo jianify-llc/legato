@@ -4,7 +4,6 @@ import {
   TASK_RENEW_MS,
   TaskLeaseLost,
   TaskTimeout,
-  TaskYield,
 } from "./policy.js";
 
 export type SliceOptions<T> = {
@@ -36,9 +35,7 @@ export async function runSlice<T>(options: SliceOptions<T>): Promise<T> {
       controller.abort(new TaskLeaseLost());
       signal.throwIfAborted();
     }
-  }, finishAfterExpiry ? () => {
-    if (Date.now() >= expiresAt) throw new TaskYield();
-  } : undefined, !!finishAfterExpiry);
+  }, undefined, !!finishAfterExpiry);
   let stopped = false;
   let heartbeat: ReturnType<typeof setTimeout> | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -57,21 +54,18 @@ export async function runSlice<T>(options: SliceOptions<T>): Promise<T> {
   };
   const scheduleRenew = () => {
     if (stopped || signal.aborted) return;
-    if (finishAfterExpiry && Date.now() >= expiresAt) return;
     heartbeat = setTimeout(
       () => {
         renewing = renew();
       },
-      Math.max(0, Math.min(renewIntervalMs, expiresAt - Date.now())),
+      finishAfterExpiry ? renewIntervalMs : Math.max(0, Math.min(renewIntervalMs, expiresAt - Date.now())),
     );
   };
   const renew = async () => {
     try {
-      if (finishAfterExpiry && Date.now() >= expiresAt) return;
       budget.assertActive();
       const next = await options.renew();
-      if (!next && finishAfterExpiry) expiresAt = 0;
-      else if (!next) lose();
+      if (!next) lose();
       else {
         expiresAt = next.getTime();
         scheduleExpiry();
