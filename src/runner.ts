@@ -4,39 +4,48 @@ import {
   TASK_RENEW_MS,
   TaskLeaseLost,
   TaskTimeout,
+  TaskYield,
 } from "./policy.js";
 
-export interface SliceOptions<T> {
+export type SliceOptions<T> = {
   startedAt: Date;
   leaseExpiresAt: Date;
+  renewIntervalMs?: number;
   signal?: AbortSignal;
   /** Return only a database-confirmed expiry; a failed/unknown renewal grants no extra time. */
   renew: () => Promise<Date | null>;
   execute: (budget: SliceBudget) => Promise<T>;
-  /** Persist fenced timeout failure before returning. A lease-lost result must not affect the new owner. */
-  onTimeout: () => Promise<void>;
   onRenewError?: (error: unknown) => void;
-}
+} & (
+  | { finishAfterHeartbeatExpiry: true; onTimeout?: never }
+  | { finishAfterHeartbeatExpiry?: false; onTimeout: () => Promise<void> }
+);
 export async function runSlice<T>(options: SliceOptions<T>): Promise<T> {
+  const renewIntervalMs = options.renewIntervalMs ?? TASK_RENEW_MS;
+  if (!Number.isSafeInteger(renewIntervalMs) || renewIntervalMs <= 0)
+    throw new RangeError("Invalid task renewal interval");
   const controller = new AbortController();
   const signal = options.signal
     ? AbortSignal.any([options.signal, controller.signal])
     : controller.signal;
   let expiresAt = options.leaseExpiresAt.getTime();
-  const budget = new SliceBudget(options.startedAt, signal, Date.now, () => {
+  const finishAfterExpiry = options.finishAfterHeartbeatExpiry;
+  const budget = new SliceBudget(options.startedAt, signal, Date.now, finishAfterExpiry ? undefined : () => {
     // Event-loop stalls can postpone timers: every synchronous boundary checks the latest confirmed expiry.
     if (Date.now() >= expiresAt) {
       controller.abort(new TaskLeaseLost());
       signal.throwIfAborted();
     }
-  });
+  }, finishAfterExpiry ? () => {
+    if (Date.now() >= expiresAt) throw new TaskYield();
+  } : undefined, !!finishAfterExpiry);
   let stopped = false;
   let heartbeat: ReturnType<typeof setTimeout> | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
   let renewing: Promise<void> | undefined;
   const lose = () => controller.abort(new TaskLeaseLost());
   const scheduleExpiry = () => {
-    if (stopped || signal.aborted) return;
+    if (finishAfterExpiry || stopped || signal.aborted) return;
     clearTimeout(expiry);
     expiry = setTimeout(
       () => {
@@ -48,24 +57,27 @@ export async function runSlice<T>(options: SliceOptions<T>): Promise<T> {
   };
   const scheduleRenew = () => {
     if (stopped || signal.aborted) return;
+    if (finishAfterExpiry && Date.now() >= expiresAt) return;
     heartbeat = setTimeout(
       () => {
         renewing = renew();
       },
-      Math.max(0, Math.min(TASK_RENEW_MS, expiresAt - Date.now())),
+      Math.max(0, Math.min(renewIntervalMs, expiresAt - Date.now())),
     );
   };
   const renew = async () => {
     try {
+      if (finishAfterExpiry && Date.now() >= expiresAt) return;
       budget.assertActive();
       const next = await options.renew();
-      if (!next) lose();
+      if (!next && finishAfterExpiry) expiresAt = 0;
+      else if (!next) lose();
       else {
         expiresAt = next.getTime();
         scheduleExpiry();
       }
     } catch (error) {
-      if (Date.now() >= expiresAt) lose();
+      if (!finishAfterExpiry && Date.now() >= expiresAt) lose();
       options.onRenewError?.(error);
     } finally {
       scheduleRenew();
@@ -80,13 +92,18 @@ export async function runSlice<T>(options: SliceOptions<T>): Promise<T> {
     clearTimeout(hardTimer);
   };
   const settleTimeout = () => {
-    timingOut ??= Promise.resolve().then(options.onTimeout);
+    timingOut ??= Promise.resolve().then(options.onTimeout!);
     return timingOut;
   };
   try {
     budget.assertActive();
+    if (finishAfterExpiry) {
+      scheduleRenew();
+      return await options.execute(budget);
+    }
+    if (!options.onTimeout) throw new TypeError("Strict slices require onTimeout");
     // Arm the hard timer only after the startup checks.
-    const timeout = new Promise<never>((_, reject) => {
+    const timeout = new Promise<T>((_, reject) => {
       hardTimer = setTimeout(
         () => {
           const error = new TaskTimeout();
@@ -108,7 +125,8 @@ export async function runSlice<T>(options: SliceOptions<T>): Promise<T> {
     return result;
   } catch (error) {
     // Cooperative deadline checks can beat a delayed timer. Both paths revoke through one settlement.
-    if (error instanceof TaskTimeout || Date.now() >= budget.hardDeadlineAt) {
+    if (finishAfterExpiry && options.signal?.aborted) throw options.signal.reason;
+    if (!finishAfterExpiry && (error instanceof TaskTimeout || Date.now() >= budget.hardDeadlineAt)) {
       const timeoutError =
         error instanceof TaskTimeout ? error : new TaskTimeout();
       stopTimers();

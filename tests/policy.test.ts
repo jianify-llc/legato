@@ -336,11 +336,12 @@ test("renewal errors retain the last confirmed deadline", async (t) => {
         const error = new Error("database unavailable");
         const running = runSlice({
           startedAt: new Date(),
-          leaseExpiresAt: new Date(Date.now() + 60_000),
+          leaseExpiresAt: new Date(Date.now() + 180_000),
+          renewIntervalMs: 60_000,
           renew: async () => {
             renewals++;
             if (!recovers || renewals !== 2) throw error;
-            return new Date(Date.now() + 60_000);
+            return new Date(Date.now() + 180_000);
           },
           execute: async (budget) =>
             new Promise((_, reject) => {
@@ -354,15 +355,82 @@ test("renewal errors retain the last confirmed deadline", async (t) => {
         });
         const rejected = assert.rejects(running, TaskLeaseLost);
         for (let i = 0; i < (recovers ? 4 : 2); i++) {
-          t.mock.timers.tick(20_000);
+          t.mock.timers.tick(59_999);
+          assert.equal(renewals, i);
+          t.mock.timers.tick(1);
           await new Promise((resolve) => setImmediate(resolve));
           assert.equal(signal.aborted, false);
+          assert.equal(renewals, i + 1);
         }
-        t.mock.timers.tick(19_999);
+        t.mock.timers.tick(59_999);
         assert.equal(signal.aborted, false);
         t.mock.timers.tick(1);
         await rejected;
       },
     );
   }
+});
+
+test("a missed heartbeat lets computed work finish but prevents another request", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  let budget!: SliceBudget;
+  let finish!: () => void;
+  let renewals = 0;
+  const running = runSlice({
+    startedAt: new Date(), leaseExpiresAt: new Date(Date.now() + 60_000),
+    finishAfterHeartbeatExpiry: true,
+    renew: async () => { renewals++; throw new Error("heartbeat unavailable"); },
+    execute: async (slice) => {
+      budget = slice;
+      await new Promise<void>((resolve) => { finish = resolve; });
+      slice.assertActive();
+      return "computed";
+    },
+  });
+  budget.assertCanStartWork();
+  t.mock.timers.tick(20_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(renewals, 1);
+  t.mock.timers.tick(40_001);
+  assert.equal(budget.signal?.aborted, false);
+  assert.throws(() => budget.requestTimeout(5_000), TaskYield);
+  assert.throws(() => budget.assertCanFinishRound(), TaskYield);
+  finish();
+  assert.equal(await running, "computed");
+});
+
+test("opt-in runs beyond soft and hard boundaries while renewing through safe persistence", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const external = new AbortController();
+  let budget!: SliceBudget;
+  let finish!: () => void;
+  let renewals = 0;
+  const running = runSlice({
+    startedAt: new Date(), leaseExpiresAt: new Date(Date.now() + 180_000),
+    renewIntervalMs: 60_000, finishAfterHeartbeatExpiry: true, signal: external.signal,
+    renew: async () => { renewals++; return new Date(Date.now() + 180_000); },
+    execute: async (slice) => {
+      budget = slice;
+      await new Promise<void>((resolve) => { finish = resolve; });
+      slice.assertActive();
+      return "saved";
+    },
+  });
+  assert.equal(budget.requestTimeout(900_000), 900_000);
+  for (let i = 0; i < 16; i++) {
+    t.mock.timers.tick(60_000);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(renewals, 16);
+  assert.equal(budget.signal?.aborted, false);
+  assert.equal(budget.shouldYield(), true);
+  assert.throws(() => budget.assertCanStartWork(), TaskYield);
+  budget.assertCanFinishRound();
+  budget.assertActive();
+  finish();
+  assert.equal(await running, "saved");
+  t.mock.timers.tick(180_000);
+  assert.equal(renewals, 16);
+  external.abort(new Error("external cancellation"));
+  assert.throws(() => budget.assertActive(), /external cancellation/);
 });

@@ -1504,3 +1504,163 @@ integration("reviewed success only updates the expected unleased manual attempt"
     assert.equal(await repo.confirmReviewedSuccessInTx(client, task.id, manual.runAttempts, review), null);
   });
 });
+
+integration("heartbeat-expired completion and reclamation have one winner", async () => {
+  const finishing = new TaskRepository<string>(schema, "uuid", { finishAfterHeartbeatExpiry: true });
+  for (const completeFirst of [false, true]) {
+    const {id, leaseId} = await claim((await create()).id);
+    const complete = (client: pg.PoolClient) => finishing.completeInTx(client, id, leaseId!, { resultCode: "COMPUTED" });
+    const recover = (client: pg.PoolClient) => finishing.reclaimExpiredInTx(client, id, leaseId!);
+    await query(`UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp() WHERE id=$1`, [id]);
+    const first = completeFirst ? complete : recover;
+    const second = completeFirst ? recover : complete;
+    const writer = await pool!.connect();
+    try {
+      const pid = (await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await writer.query("BEGIN");
+      const { pending } = await tx(async (winner) => {
+        assert.ok(await first(winner));
+        const pending = second(writer);
+        let blocked = false;
+        for (let n=0; n<100 && !blocked; n++) {
+          const r = await query("SELECT cardinality(pg_blocking_pids($1))>0 AS blocked FROM pg_sleep(0.005)", [pid]);
+          blocked = r.rows[0].blocked;
+        }
+        assert.ok(blocked, "the other transaction reached the contested row");
+        return {pending};
+      });
+      assert.equal(await pending, null);
+      await writer.query("COMMIT");
+      const record = (await finishing.readInTx(pool!, id))!;
+      assert.equal(record.status, completeFirst ? "succeeded" : "pending");
+      assert.equal(record.failureCount, 0);
+    } finally {
+      await writer.query("ROLLBACK");
+      writer.release();
+    }
+  }
+});
+
+integration("after heartbeat expiry only the owner can report a terminal failure", async () => {
+  const finishing = new TaskRepository<string>(schema, "uuid", { finishAfterHeartbeatExpiry: true });
+  const { id, leaseId } = await claim((await create()).id);
+  await query(`UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp() WHERE id=$1`, [id]);
+  const terminal = { code: "QUOTA_EXCEEDED", retryable: false };
+  assert.equal(await finishing.failInTx(pool!, id, crypto.randomUUID(), terminal, policy), null);
+  assert.equal(await finishing.failInTx(pool!, id, leaseId!, failure, policy), null);
+  assert.equal((await finishing.failInTx(pool!, id, leaseId!, terminal, policy))?.status, "failed");
+});
+
+integration("computed effects commit when a row lock spans the hard deadline and ownership remains", async () => {
+  const finishing = new TaskRepository<string>(schema, "uuid", { finishAfterHeartbeatExpiry: true });
+  const task = await claim((await create()).id);
+  const { rows: [clock] } = await query(
+    `UPDATE "${schema}".queue_tasks SET started_at=clock_timestamp()-interval '839 seconds'
+     WHERE id=$1 RETURNING started_at+interval '840 seconds' AS deadline`, [task.id]);
+  let completed!: Promise<void>;
+  await tx(async (holder) => {
+    await holder.query(`SELECT id FROM "${schema}".queue_tasks WHERE id=$1 FOR UPDATE`, [task.id]);
+    let writerPid: number | undefined;
+    completed = tx(async (writer) => {
+      writerPid = (await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      await writer.query(`INSERT INTO "${schema}".business_effects VALUES ($1)`, [task.id]);
+      const completed = await finishing.completeInTx(writer, task.id, task.leaseId!, {resultCode:"COMPUTED"});
+      if (!completed) throw new TaskLeaseLost();
+    });
+    let blocked = false;
+    for (let n=0; n<100 && !blocked; n++) {
+      const r = await query("SELECT cardinality(pg_blocking_pids($1))>0 AS blocked, clock_timestamp()<$2 AS in_time FROM pg_sleep(0.005)", [writerPid,clock.deadline]);
+      blocked = r.rows[0].blocked;
+      if (blocked) assert.ok(r.rows[0].in_time);
+    }
+    assert.ok(blocked);
+    await holder.query("SELECT pg_sleep(greatest(0,extract(epoch FROM ($1::timestamptz-clock_timestamp())))+0.02)", [clock.deadline]);
+  });
+  await completed;
+  assert.equal((await repo.readInTx(pool!, task.id))?.status, "succeeded");
+  assert.equal((await query(`SELECT id FROM "${schema}".business_effects WHERE id=$1`, [task.id])).rowCount, 1);
+});
+
+integration("hard-expired publication and interruption have one winner", async () => {
+  const finishing = new TaskRepository<string>(schema, "uuid", { finishAfterHeartbeatExpiry: true });
+  for (const publishFirst of [true, false]) {
+    const { id, leaseId } = await claim((await create()).id);
+    await query(`UPDATE "${schema}".queue_tasks SET started_at=clock_timestamp()-interval '841 seconds',lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`, [id]);
+    assert.ok(await finishing.saveCheckpointInTx(pool!, id, leaseId!, null, { step: 1 }));
+    const publish = (c: pg.PoolClient) => finishing.completeInTx(c, id, leaseId!, { resultCode: "COMPUTED" });
+    const interrupt = (c: pg.PoolClient) => finishing.yieldInTx(c, id, leaseId!, undefined);
+    const second = await pool!.connect();
+    try {
+      await second.query("BEGIN");
+      const pid = (await second.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const pending = await tx(async (first) => {
+        assert.ok(await (publishFirst ? publish(first) : interrupt(first)));
+        const operation = publishFirst ? interrupt(second) : publish(second);
+        let blocked = false;
+        for (let i = 0; i < 100 && !blocked; i++) {
+          blocked = (await query("SELECT cardinality(pg_blocking_pids($1))>0 AS blocked FROM pg_sleep(0.005)", [pid])).rows[0].blocked;
+        }
+        assert.ok(blocked);
+        return { operation };
+      });
+      assert.equal(await pending.operation, null);
+      await second.query("COMMIT");
+      const record = (await repo.readInTx(pool!, id))!;
+      assert.equal(record.status, publishFirst ? "succeeded" : "pending");
+      assert.deepEqual(record.executionState, { step: 1 });
+      assert.equal(record.failureCount, 0);
+    } finally {
+      await second.query("ROLLBACK");
+      second.release();
+    }
+  }
+});
+
+integration("opt-in renewal and reclaim use current lease and have no hard cutoff", async () => {
+  const soft = new TaskRepository<string>(schema, "uuid", { finishAfterHeartbeatExpiry: true });
+  const task = (await soft.claimInTx(pool!, (await create()).id, { leaseMs: 900_000 }))!;
+  assert.ok(task.leaseExpiresAt!.getTime() - task.startedAt!.getTime() > 840_000);
+  await query(`UPDATE "${schema}".queue_tasks SET started_at=clock_timestamp()-interval '20 minutes',lease_expires_at=clock_timestamp()+interval '1 second' WHERE id=$1`, [task.id]);
+  const writer = await pool!.connect();
+  let pending: Promise<TaskRecord<string> | null> | undefined;
+  try {
+    const pid = (await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+    await tx(async (holder) => {
+      assert.ok(await soft.renewInTx(holder, task.id, task.leaseId!, 180_000));
+      await holder.query("SELECT pg_sleep(1.05)");
+      pending = soft.reclaimExpiredInTx(writer, task.id, task.leaseId!);
+      let blocked = false;
+      for (let i = 0; i < 100 && !blocked; i++) {
+        blocked = (await query("SELECT cardinality(pg_blocking_pids($1))>0 AS blocked FROM pg_sleep(0.005)", [pid])).rows[0].blocked;
+      }
+      assert.ok(blocked);
+    });
+    assert.equal(await pending, null);
+    const renewed = (await soft.readInTx(pool!, task.id))!;
+    assert.equal(renewed.status, "running");
+    assert.ok(renewed.leaseExpiresAt!.getTime() > Date.now());
+    assert.ok(await soft.saveCheckpointInTx(pool!, task.id, task.leaseId!, null, { saved: true }));
+    await query(`UPDATE "${schema}".queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`, [task.id]);
+    assert.equal(await soft.reclaimExpiredInTx(pool!, task.id, crypto.randomUUID()), null);
+    const reclaimed = (await soft.reclaimExpiredInTx(pool!, task.id, task.leaseId!))!;
+    assert.equal(reclaimed.status, "pending");
+    assert.equal(reclaimed.failureCount, 0);
+    assert.deepEqual(reclaimed.executionState, { saved: true });
+    assert.ok(reclaimed.executionMs! > 840_000);
+    assert.equal(await soft.completeInTx(pool!, task.id, task.leaseId!, { resultCode: "STALE" }), null);
+  } finally {
+    if (pending) await Promise.allSettled([pending]);
+    writer.release();
+  }
+});
+
+integration("opt-in scoped revocation records heartbeat loss even after fourteen minutes", async () => {
+  const soft = new TaskRepository<string>(schema, "uuid", { finishAfterHeartbeatExpiry: true });
+  const task = (await soft.claimInTx(pool!, (await create()).id))!;
+  await query(`UPDATE "${schema}".queue_tasks SET started_at=clock_timestamp()-interval '20 minutes',
+    lease_expires_at=clock_timestamp() WHERE id=$1`, [task.id]);
+  const expired = await soft.revokeInTx(pool!, task.id, { ...failure, code: "HEARTBEAT_LOST" }, policy, {
+    leaseId: task.leaseId!, type: task.type, userId: null, timeoutCode: "HARD_TIMEOUT",
+  });
+  assert.equal(expired?.resultCode, "HEARTBEAT_LOST");
+});

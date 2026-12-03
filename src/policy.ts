@@ -31,6 +31,8 @@ export class SliceBudget {
     readonly signal?: AbortSignal,
     private readonly now: () => number = Date.now,
     private readonly assertLease?: () => void,
+    private readonly assertHeartbeat?: () => void,
+    private readonly finishAfterHeartbeatExpiry = false,
   ) {
     const start = startedAt instanceof Date ? startedAt.getTime() : startedAt;
     this.softDeadlineAt = start + SOFT_SLICE_MS;
@@ -38,16 +40,29 @@ export class SliceBudget {
   }
   assertActive() {
     this.signal?.throwIfAborted();
-    if (this.now() >= this.hardDeadlineAt) throw new TaskTimeout();
+    if (!this.finishAfterHeartbeatExpiry && this.now() >= this.hardDeadlineAt) throw new TaskTimeout();
     this.assertLease?.();
   }
   shouldYield(reserveMs = 0) {
     this.assertActive();
     return this.now() + reserveMs >= this.softDeadlineAt;
   }
+  /** Finish the accepted round through its next durable checkpoint. */
+  assertCanFinishRound() {
+    this.assertActive();
+    this.assertHeartbeat?.();
+  }
+  assertCanStartWork() {
+    this.assertCanFinishRound();
+    if (this.finishAfterHeartbeatExpiry && this.now() >= this.softDeadlineAt) throw new TaskYield();
+  }
   /** Never start a model call without a positive soft budget and closing reserve. */
   requestTimeout(maxMs: number, reserveMs = 30_000) {
-    this.assertActive();
+    this.assertCanStartWork();
+    if (this.finishAfterHeartbeatExpiry) {
+      if (maxMs <= 0) throw new TaskYield();
+      return maxMs;
+    }
     const timeout = Math.min(
       maxMs,
       this.softDeadlineAt - this.now() - reserveMs,

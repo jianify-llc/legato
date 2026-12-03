@@ -65,8 +65,8 @@ const names = [
   "retry_of_task_id",
 ];
 const leaseTimes = "id, lease_expires_at, started_at";
-const checkpointMatches = (parameter: string) =>
-  `NULLIF(locked.execution_state,'null'::jsonb) IS NOT DISTINCT FROM NULLIF(${parameter}::jsonb,'null'::jsonb)`;
+const checkpointMatches = (parameter: string, row = "locked") =>
+  `NULLIF(${row}.execution_state,'null'::jsonb) IS NOT DISTINCT FROM NULLIF(${parameter}::jsonb,'null'::jsonb)`;
 const camel = (name: string) =>
   name.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 const numeric = new Set([
@@ -112,6 +112,7 @@ export class TaskRepository<I extends TaskId = string> {
   constructor(
     schema: string,
     readonly idType: "uuid" | "bigint" = "uuid",
+    private readonly policy: { finishAfterHeartbeatExpiry?: boolean } = {},
   ) {
     this.table = `${identifier(schema)}."queue_tasks"`;
   }
@@ -162,20 +163,28 @@ export class TaskRepository<I extends TaskId = string> {
   ) {
     return this.one(tx, this.afterLockSql(text, columns, candidate), values);
   }
+  private oneOwnedWrite(direct: boolean, tx: Sql, update: string, values: unknown[], columns: string, candidate: string, predicate: (row: string) => string) {
+    const where = direct ? `${candidate} AND ${predicate("t")}` : this.lockedRowWhere(predicate("locked"));
+    const statement = `${update} WHERE ${where} RETURNING ${this.projection()}`;
+    return direct ? this.one(tx, statement, values) : this.oneAfterLock(tx, statement, values, columns, candidate);
+  }
   private runningOwner() {
-    return "t.id=$1 AND t.status='running' AND t.lease_id=$2";
+    return "t.id=$1 AND t.lease_id=$2";
   }
   private unexpiredLease(row: string) {
-    return `${row}.lease_expires_at>clock_timestamp()
-      AND ${row}.started_at+${HARD_SLICE_MS}*interval '1 millisecond'>clock_timestamp()`;
+    return `${row}.lease_expires_at>clock_timestamp()${this.policy.finishAfterHeartbeatExpiry ? "" : `
+      AND ${row}.started_at+${HARD_SLICE_MS}*interval '1 millisecond'>clock_timestamp()`}`;
   }
   private lockedRowWhere(predicate = this.unexpiredLease("locked")) {
     return `t.id=(SELECT locked.id FROM legato_locked AS locked WHERE ${predicate})`;
   }
-  private elapsed() {
+  private elapsed(reclaim = false) {
+    const end = this.policy.finishAfterHeartbeatExpiry
+      ? (reclaim ? "least(clock_timestamp(),t.lease_expires_at)" : "clock_timestamp()")
+      : `least(clock_timestamp(),t.lease_expires_at,t.started_at+${HARD_SLICE_MS}*interval '1 millisecond')`;
     // NULL is a legacy unknown duration and remains unknown after later slices.
     return `t.execution_ms+CASE WHEN t.status='running' AND t.lease_id IS NOT NULL AND t.started_at IS NOT NULL
-      THEN greatest(0,floor(extract(epoch FROM (least(clock_timestamp(),t.lease_expires_at,t.started_at+${HARD_SLICE_MS}*interval '1 millisecond')-t.started_at))*1000))::bigint ELSE 0 END`;
+      THEN greatest(0,floor(extract(epoch FROM (${end}-t.started_at))*1000))::bigint ELSE 0 END`;
   }
   async readInTx(tx: Sql, id: I, lock = false) {
     return this.one(
@@ -261,7 +270,8 @@ export class TaskRepository<I extends TaskId = string> {
     return [id, crypto.randomUUID(), leaseMs];
   }
   private claimUpdate(now = "clock_timestamp()") {
-    return `UPDATE ${this.table} AS t SET status='running',lease_id=$2,lease_expires_at=least(${now}+$3*interval '1 millisecond',${now}+${HARD_SLICE_MS}*interval '1 millisecond'),
+    const expiry = this.policy.finishAfterHeartbeatExpiry ? `${now}+$3*interval '1 millisecond'` : `least(${now}+$3*interval '1 millisecond',${now}+${HARD_SLICE_MS}*interval '1 millisecond')`;
+    return `UPDATE ${this.table} AS t SET status='running',lease_id=$2,lease_expires_at=${expiry},
       first_started_at=CASE WHEN run_attempts=0 THEN ${now} ELSE first_started_at END,
       started_at=${now},run_attempts=run_attempts+1,dispatch_failures=0,next_dispatch_at=NULL,updated_at=${now}`;
   }
@@ -339,8 +349,9 @@ export class TaskRepository<I extends TaskId = string> {
   async renewInTx(tx: Sql, id: I, owner: string, leaseMs = TASK_LEASE_MS): Promise<Date | null> {
     if (!Number.isSafeInteger(leaseMs) || leaseMs <= 0)
       throw new RangeError("Invalid task lease duration");
+    const expiry = this.policy.finishAfterHeartbeatExpiry ? "clock_timestamp()+$3*interval '1 millisecond'" : `least(clock_timestamp()+$3*interval '1 millisecond',started_at+${HARD_SLICE_MS}*interval '1 millisecond')`;
     const update = `UPDATE ${this.table} AS t
-      SET lease_expires_at=least(clock_timestamp()+$3*interval '1 millisecond',started_at+${HARD_SLICE_MS}*interval '1 millisecond'),
+      SET lease_expires_at=${expiry},
         updated_at=clock_timestamp()
       WHERE ${this.lockedRowWhere()} RETURNING t.lease_expires_at`;
     const { rows: [row] } = await tx.query<{ lease_expires_at: Date | string }>(
@@ -356,13 +367,15 @@ export class TaskRepository<I extends TaskId = string> {
     previous: Json | null,
     next: Json,
   ) {
-    return this.oneAfterLock(
-      tx,
-      `UPDATE ${this.table} AS t SET execution_state=$4::jsonb,updated_at=clock_timestamp()
-      WHERE ${this.lockedRowWhere(`${this.unexpiredLease("locked")} AND ${checkpointMatches("$3")}`)} RETURNING ${this.projection()}`,
+    const direct = !!this.policy.finishAfterHeartbeatExpiry;
+    const predicate = (row: string) => `${direct ? "TRUE" : this.unexpiredLease(row)} AND ${checkpointMatches("$3", row)}`;
+    return this.oneOwnedWrite(
+      direct, tx,
+      `UPDATE ${this.table} AS t SET execution_state=$4::jsonb,updated_at=clock_timestamp()`,
       [id, owner, checkpoint(previous), checkpoint(next)],
       `${leaseTimes}, execution_state`,
       this.runningOwner(),
+      predicate,
     );
   }
   async yieldInTx(
@@ -381,13 +394,13 @@ export class TaskRepository<I extends TaskId = string> {
       throw new RangeError("Minimum yield delay must be a non-negative integer");
     const candidate = `${this.runningOwner()} AND t.execution_mode='queue'
       AND ($10::text IS NULL OR t.type=$10)`;
-    return this.oneAfterLock(
-      tx,
+    const direct = !!this.policy.finishAfterHeartbeatExpiry;
+    const predicate = (row: string) => direct ? "TRUE" : this.unexpiredLease(row);
+    return this.oneOwnedWrite(
+      direct, tx,
       `UPDATE ${this.table} AS t SET status='pending',execution_state=CASE WHEN $8 THEN $3::jsonb ELSE t.execution_state END,
       next_run_at=greatest(COALESCE($4::timestamptz,clock_timestamp()),clock_timestamp()+$9::bigint*interval '1 millisecond'),
-      execution_ms=${this.elapsed()},lease_id=NULL,lease_expires_at=NULL,started_at=NULL,next_dispatch_at=NULL,result_code=$5,result=CASE WHEN $6 THEN $7::jsonb ELSE result END,updated_at=clock_timestamp()
-      WHERE ${this.lockedRowWhere()}
-      RETURNING ${this.projection()}`,
+      execution_ms=${this.elapsed()},lease_id=NULL,lease_expires_at=NULL,started_at=NULL,next_dispatch_at=NULL,result_code=$5,result=CASE WHEN $6 THEN $7::jsonb ELSE result END,updated_at=clock_timestamp()`,
       [
         id,
         owner,
@@ -402,15 +415,19 @@ export class TaskRepository<I extends TaskId = string> {
       ],
       leaseTimes,
       candidate,
+      predicate,
     );
   }
-  async completeInTx(tx: Sql, id: I, owner: string, completion: Completion) {
-    return this.oneAfterLock(
-      tx,
+  async completeInTx(
+    tx: Sql, id: I, owner: string, completion: Completion,
+  ) {
+    const direct = !!this.policy.finishAfterHeartbeatExpiry;
+    const predicate = (row: string) => direct ? "TRUE" : this.unexpiredLease(row);
+    return this.oneOwnedWrite(
+      direct, tx,
       `UPDATE ${this.table} AS t SET status='succeeded',result=$3::jsonb,result_code=$4,
       execution_state=CASE WHEN $5 THEN $6::jsonb ELSE execution_state END,
-      execution_ms=${this.elapsed()},lease_id=NULL,lease_expires_at=NULL,started_at=NULL,next_dispatch_at=NULL,finished_at=clock_timestamp(),updated_at=clock_timestamp()
-      WHERE ${this.lockedRowWhere()} RETURNING ${this.projection()}`,
+      execution_ms=${this.elapsed()},lease_id=NULL,lease_expires_at=NULL,started_at=NULL,next_dispatch_at=NULL,finished_at=clock_timestamp(),updated_at=clock_timestamp()`,
       [
         id,
         owner,
@@ -421,6 +438,7 @@ export class TaskRepository<I extends TaskId = string> {
       ],
       leaseTimes,
       this.runningOwner(),
+      predicate,
     );
   }
   /** Empty/no-op batches finish without pretending a worker/model slice was executed. */
@@ -497,17 +515,21 @@ export class TaskRepository<I extends TaskId = string> {
     const progress = completion?.checkpoint;
     const nextCheckpoint = progress?.next;
     const hardExpired = `locked.started_at+${HARD_SLICE_MS}*interval '1 millisecond'<=clock_timestamp()`;
-    const eligible = expired
-      ? `(locked.lease_expires_at<=clock_timestamp() OR ${hardExpired})`
-      : `${this.unexpiredLease("locked")}${progress ? ` AND ${checkpointMatches("$14")}` : ""}`;
-    const code = revoked
+    const finishAfterExpiry = this.policy.finishAfterHeartbeatExpiry && !expired && (failure.manual || !failure.retryable);
+    const eligible = (row: string) => expired
+      ? this.policy.finishAfterHeartbeatExpiry
+        ? `(${row}.lease_expires_at<=clock_timestamp())`
+        : `(${row}.lease_expires_at<=clock_timestamp() OR ${row}.started_at+${HARD_SLICE_MS}*interval '1 millisecond'<=clock_timestamp())`
+      : `${finishAfterExpiry ? "TRUE" : this.unexpiredLease(row)}${progress ? ` AND ${checkpointMatches("$14", row)}` : ""}`;
+    const useTimeoutCode = revoked && !this.policy.finishAfterHeartbeatExpiry;
+    const code = useTimeoutCode
       ? `(SELECT CASE WHEN ${hardExpired} THEN $15::text ELSE $3::text END FROM legato_locked AS locked)`
       : "$3::text";
     const count = `${failureCountSql()}+1`;
     const again = `$4 AND execution_mode='queue' AND ($5::integer IS NULL OR ${count}<$5)`;
     const next = `greatest(clock_timestamp()+($6::double precision[])[least(array_length($6::double precision[],1),${count})]*interval '1 minute',COALESCE($7::timestamptz,clock_timestamp()))`;
     const retry = `${again} AND (expires_at IS NULL OR ${next}<expires_at)`;
-    return this.oneAfterLock(
+    return this.oneOwnedWrite(!!finishAfterExpiry,
       tx,
       `UPDATE ${this.table} AS t SET
       status=CASE WHEN $8 THEN 'manual' WHEN ${retry} THEN 'retry_wait' ELSE 'failed' END,
@@ -517,8 +539,7 @@ export class TaskRepository<I extends TaskId = string> {
       last_failed_run_attempt=run_attempts,last_failed_at=clock_timestamp(),result_code=${code},
       result=CASE WHEN $11 THEN $12::jsonb ELSE result END,
       ${nextCheckpoint !== undefined ? "execution_state=$15::jsonb," : ""}
-      execution_ms=${this.elapsed()},lease_id=NULL,lease_expires_at=NULL,started_at=NULL,next_dispatch_at=NULL,updated_at=clock_timestamp()
-      WHERE ${this.lockedRowWhere(eligible)} RETURNING ${this.projection()}`,
+      execution_ms=${this.elapsed()},lease_id=NULL,lease_expires_at=NULL,started_at=NULL,next_dispatch_at=NULL,updated_at=clock_timestamp()`,
       [
         id,
         owner,
@@ -534,7 +555,7 @@ export class TaskRepository<I extends TaskId = string> {
         JSON.stringify(completion?.result ?? null),
         completion?.expectedType ?? null,
         ...(revoked
-          ? [revoked.userId, revoked.timeoutCode]
+          ? [revoked.userId, ...(useTimeoutCode ? [revoked.timeoutCode] : [])]
           : progress
             ? [
                 checkpoint(progress.previous),
@@ -544,6 +565,7 @@ export class TaskRepository<I extends TaskId = string> {
       ],
       progress ? `${leaseTimes}, execution_state` : leaseTimes,
       candidate,
+      eligible,
     );
   }
   failInTx(
@@ -567,6 +589,14 @@ export class TaskRepository<I extends TaskId = string> {
     const leaseId = typeof owner === "string" ? owner : revocation?.leaseId ?? null;
     return this.fail(tx, id, leaseId, failure, policy, true,
       revocation ? { expectedType: revocation.type, revocation } : undefined);
+  }
+  /** Reclaim only the expired owner observed by a scanner, without spending failure budget. */
+  async reclaimExpiredInTx(tx: Sql, id: I, owner: string) {
+    return this.one(tx,
+      `UPDATE ${this.table} AS t SET status='pending',next_run_at=clock_timestamp(),
+      execution_ms=${this.elapsed(true)},lease_id=NULL,lease_expires_at=NULL,started_at=NULL,next_dispatch_at=NULL,updated_at=clock_timestamp()
+      WHERE ${this.runningOwner()} AND t.lease_expires_at<=clock_timestamp() RETURNING ${this.projection()}`,
+      [id, owner]);
   }
   async reserveDispatchInTx(tx: Sql, id: I, limit?: number | null) {
     const reservation = await this.reserveDispatchByTypeInTx(tx, id, new Map(), limit ?? null);
@@ -683,8 +713,8 @@ export class TaskRepository<I extends TaskId = string> {
   }
   /** A stopped deployment may clear private checkpoints only after all confirmed execution rights have expired. */
   async stopForMigrationInTx(tx: Sql, id: I) {
-    const expired = `locked.lease_id IS NULL OR locked.lease_expires_at<=clock_timestamp()
-      OR locked.started_at+${HARD_SLICE_MS}*interval '1 millisecond'<=clock_timestamp()`;
+    const expired = `locked.lease_id IS NULL OR locked.lease_expires_at<=clock_timestamp()${this.policy.finishAfterHeartbeatExpiry ? "" : `
+      OR locked.started_at+${HARD_SLICE_MS}*interval '1 millisecond'<=clock_timestamp()`}`;
     return this.oneAfterLock(
       tx,
       `UPDATE ${this.table} AS t SET execution_state=NULL,execution_ms=${this.elapsed()},
