@@ -26,6 +26,8 @@ Use the repository root on `feature/mvp` for daily development.
 
 Follow the [Jianify development guide](https://github.com/jianify-llc/Jianify-LLC/blob/main/docs/engineering/development.md) for code review, testing and long-running handoffs.
 
+Follow the [Jianify third-party API observability standard](https://github.com/jianify-llc/Jianify-LLC/blob/main/docs/engineering/third-party-observability.md) when adding an external integration. Applications own telemetry for external calls made by their handlers.
+
 Before merging a lease change or packaging Legato, set `LEGATO_TEST_DATABASE_URL` to an isolated PostgreSQL database and run `pnpm verify`. It requires the URL, then type-checks, builds and runs the full suite, including renewal and lock contention. The test account needs permission to create and drop a schema. For a quick test run, `pnpm test` skips database tests when the URL is unset.
 
 ## Consumer defaults
